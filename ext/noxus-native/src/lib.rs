@@ -1,4 +1,5 @@
 mod catalog;
+mod lyric_follow;
 mod lyrics;
 mod player;
 
@@ -19,6 +20,7 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 #[native_module("noxus-native")]
 fn native(registry: &mut Registry) {
     registry.module::<Music>();
+    registry.class::<lyric_follow::LyricFollow>();
     registry.module::<player::Player>();
 }
 

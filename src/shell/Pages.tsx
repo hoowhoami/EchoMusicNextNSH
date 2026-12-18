@@ -1,5 +1,5 @@
-import { effect, linkedSignal, Image, List, signal, View, type ListRef } from 'nsh'
-import { Music, Player } from 'noxus-native'
+import { cleanup, effect, linkedSignal, reduceMotion, Image, List, signal, View, type ListRef } from 'nsh'
+import { LyricFollow, Music, Player } from 'noxus-native'
 import { Button, Label, Range, PageHeading, Cover, Scroller } from '../ui/controls'
 import { Status, Options } from '../ui/Library'
 import { accent, setAccent, scheme, setScheme, palette as c, metrics as m } from '../ui/theme'
@@ -211,9 +211,48 @@ function Account() {
 }
 function Lyrics() {
   let list: ListRef | undefined
+  const follow = new LyricFollow()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let trackKey: string | undefined
+
+  function clearResume() {
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+  }
+
+  function center(index: number, animated: boolean) {
+    if (index >= 0) list?.scrollToIndex({ index, animated: animated && !reduceMotion(), viewPosition: 0.5 })
+  }
+
+  function armResume(delay: number) {
+    clearResume()
+    if (delay < 0) return
+    timer = setTimeout(() => {
+      timer = undefined
+      if (follow.resume()) center(line(), true)
+    }, delay)
+  }
+
+  function postponeResume() {
+    const delay = follow.motion()
+    if (delay >= 0) armResume(delay)
+  }
+
   effect(() => {
-    const i = line()
-    if (i >= 0 && lines().length) list?.scrollToIndex({ index: i, animated: true, viewPosition: 0.5 })
+    const key = song()?.key
+    const changed = trackKey !== key
+    if (changed) {
+      trackKey = key
+      clearResume()
+      follow.reset()
+    }
+    const index = line()
+    if (follow.following()) center(index, !changed)
+  })
+
+  cleanup(() => {
+    clearResume()
+    follow.dispose()
   })
   return (
     <View class="flex-1 flex-row items-center px-10 gap-10">
@@ -228,6 +267,16 @@ function Lyrics() {
             each={lines()}
             ref={(v) => (list = v)}
             initialScrollIndex={Math.max(0, line())}
+            onWheel={({ delta }) => {
+              if (Math.abs(delta.y) > Math.abs(delta.x) && lines().length > 1) armResume(follow.wheel())
+            }}
+            onScrollDragStart={() => {
+              clearResume()
+              follow.beginDrag()
+            }}
+            onScrollDragEnd={() => armResume(follow.endDrag())}
+            onScroll={postponeResume}
+            onMomentumEnd={postponeResume}
             class="flex-1"
           >
             {(item, i) => (
