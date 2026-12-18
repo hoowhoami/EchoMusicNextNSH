@@ -5,12 +5,15 @@ enum State {
     Following,
     Dragging,
     Browsing,
+    Seeking(u32),
 }
 
 /// Owns the playback lyric viewport's follow policy, one instance per viewport.
 #[nsh_core::prelude::class]
 pub struct LyricFollow {
     state: State,
+    seek_token: u32,
+    pending_seek: Option<u32>,
 }
 
 #[nsh_core::prelude::class]
@@ -19,6 +22,8 @@ impl LyricFollow {
     pub fn new() -> Self {
         Self {
             state: State::Following,
+            seek_token: 0,
+            pending_seek: None,
         }
     }
 
@@ -66,8 +71,38 @@ impl LyricFollow {
         true
     }
 
+    /// Hold the browsed viewport while the player confirms a lyric seek.
+    /// Zero means an earlier request is still pending.
+    pub fn begin_seek(&mut self) -> u32 {
+        if self.pending_seek.is_some() {
+            return 0;
+        }
+        self.seek_token = self.seek_token.wrapping_add(1).max(1);
+        self.pending_seek = Some(self.seek_token);
+        self.state = State::Seeking(self.seek_token);
+        self.seek_token
+    }
+
+    /// Accept only the current request. A failure returns to timed browsing.
+    pub fn finish_seek(&mut self, token: u32, confirmed: bool) -> bool {
+        if self.pending_seek != Some(token) {
+            return false;
+        }
+        self.pending_seek = None;
+        if self.state != State::Seeking(token) {
+            return false;
+        }
+        self.state = if confirmed {
+            State::Following
+        } else {
+            State::Browsing
+        };
+        true
+    }
+
     /// A different track always starts in follow mode.
     pub fn reset(&mut self) {
+        self.pending_seek = None;
         self.state = State::Following;
     }
 }
@@ -95,6 +130,43 @@ mod tests {
         assert_eq!(follow.motion(), 3000);
         assert!(follow.resume());
         assert!(follow.following());
+    }
+
+    #[test]
+    fn seek_holds_the_browsed_row_past_its_old_deadline() {
+        let mut follow = LyricFollow::new();
+        assert_eq!(follow.wheel(), 3000);
+        let token = follow.begin_seek();
+        assert_ne!(token, 0);
+        assert_eq!(follow.begin_seek(), 0);
+        assert!(!follow.resume());
+        assert!(!follow.following());
+        assert!(follow.finish_seek(token, true));
+        assert!(follow.following());
+    }
+
+    #[test]
+    fn a_stale_seek_cannot_take_over_a_new_track_or_drag() {
+        let mut follow = LyricFollow::new();
+        let old = follow.begin_seek();
+        follow.reset();
+        let current = follow.begin_seek();
+        assert!(!follow.finish_seek(old, true));
+        assert!(!follow.following());
+        follow.begin_drag();
+        assert_eq!(follow.begin_seek(), 0);
+        assert!(!follow.finish_seek(current, true));
+        assert!(!follow.resume());
+        assert_ne!(follow.begin_seek(), 0);
+    }
+
+    #[test]
+    fn failed_seek_restarts_the_browse_timer() {
+        let mut follow = LyricFollow::new();
+        let token = follow.begin_seek();
+        assert!(follow.finish_seek(token, false));
+        assert_eq!(follow.motion(), 3000);
+        assert!(!follow.following());
     }
 
     #[test]

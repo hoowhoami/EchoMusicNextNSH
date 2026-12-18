@@ -14,7 +14,7 @@ import {
   line,
   lines,
   position,
-  seek,
+  seekLyric,
   lyricStatus,
   gains,
   saveSettings,
@@ -214,6 +214,7 @@ function Lyrics() {
   const follow = new LyricFollow()
   let timer: ReturnType<typeof setTimeout> | undefined
   let trackKey: string | undefined
+  let disposed = false
 
   function clearResume() {
     if (timer !== undefined) clearTimeout(timer)
@@ -238,6 +239,16 @@ function Lyrics() {
     if (delay >= 0) armResume(delay)
   }
 
+  async function jumpToLyric(seconds: number) {
+    const token = follow.beginSeek()
+    if (!token) return
+    clearResume()
+    const confirmed = await seekLyric(seconds)
+    if (disposed || !follow.finishSeek(token, confirmed)) return
+    if (confirmed) center(line(), false)
+    else postponeResume()
+  }
+
   effect(() => {
     const key = song()?.key
     const changed = trackKey !== key
@@ -251,6 +262,7 @@ function Lyrics() {
   })
 
   cleanup(() => {
+    disposed = true
     clearResume()
     follow.dispose()
   })
@@ -280,7 +292,14 @@ function Lyrics() {
             class="flex-1"
           >
             {(item, i) => (
-              <View onPress={() => seek(item().time)} class="min-h-15.5 py-3.5 justify-center">
+              <View
+                onPress={({ clickCount }) => {
+                  if (clickCount === 2 || clickCount === 0) void jumpToLyric(item().time)
+                }}
+                role="button"
+                accessibilityLabel={item().text}
+                class="min-h-15.5 py-3.5 justify-center"
+              >
                 {line() === i() && item().words.length ? (
                   <TimedLyricText words={item().words} seconds={position()} accent={c().accent} dim={c().secondary} />
                 ) : (

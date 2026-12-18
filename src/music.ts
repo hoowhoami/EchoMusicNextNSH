@@ -50,7 +50,8 @@ export const deadline = signal(0),
 let seq = 0,
   loaded = false,
   checking = false,
-  lastSaved = 0
+  lastSaved = 0,
+  clockRevision = 0
 function settings() {
   return {
     volume: volume(),
@@ -234,13 +235,39 @@ export function skip(step: number, auto = false) {
   }
   start(queue(), i)
 }
-export async function seek(time: number) {
-  if (loading()) return
+async function seekOnTrack(time: number, n: number) {
+  if (loading() || !Number.isFinite(time)) return false
   const value = Math.min(duration(), Math.max(0, time))
-  if (!loaded || (await command(Player.seek(seq, value)))) {
+  try {
+    if (loaded) await Player.seek(n, value)
+    if (n !== seq) return false
+    clockRevision++
     position.set(value)
     checkpoint()
+    return true
+  } catch (e) {
+    if (n === seq) toast(String(e))
+    return false
   }
+}
+export async function seek(time: number) {
+  await seekOnTrack(time, seq)
+}
+export async function seekLyric(time: number) {
+  if (!loaded) return false
+  const n = seq
+  const resume = !playing()
+  if (!(await seekOnTrack(time, n)) || n !== seq) return false
+  if (resume && !playing()) {
+    try {
+      await Player.play(n)
+      if (n !== seq) return false
+      playing.set(true)
+    } catch (e) {
+      if (n === seq) toast(String(e))
+    }
+  }
+  return n === seq
 }
 export async function tick() {
   if (checking) return
@@ -252,9 +279,10 @@ export async function tick() {
   if (!loaded || !playing()) return
   checking = true
   const n = seq
+  const revision = clockRevision
   try {
     const state = await Player.state(n)
-    if (n !== seq) return
+    if (n !== seq || revision !== clockRevision) return
     if (state.ended) {
       skip(1, true)
       return
@@ -271,7 +299,7 @@ export async function tick() {
       lastSaved = Date.now()
     }
   } catch (e) {
-    if (n === seq) {
+    if (n === seq && revision === clockRevision) {
       stop()
       toast(String(e))
     }
