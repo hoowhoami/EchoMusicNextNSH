@@ -1,4 +1,5 @@
 mod catalog;
+mod lyrics;
 mod player;
 
 use nsh_core::prelude::*;
@@ -33,6 +34,34 @@ impl Music {
             .spawn(async move { catalog::query(&operation, input).await })
             .await
             .map_err(|_| "音乐服务不可用")?
+    }
+
+    /// Parse LRC/KRC on the Rust worker, keeping timing rules out of TSX.
+    pub async fn parse_lyrics(raw: String) -> Result<Vec<lyrics::LyricLine>, String> {
+        RUNTIME
+            .spawn_blocking(move || lyrics::parse(&raw))
+            .await
+            .map_err(|_| "歌词解析失败")?
+    }
+
+    /// Convert the complete lines, preserving word timing when they still align.
+    pub async fn convert_timed_lyrics(
+        mut lines: Vec<lyrics::LyricLine>,
+        profile: String,
+    ) -> Result<Vec<lyrics::LyricLine>, String> {
+        RUNTIME
+            .spawn_blocking(move || {
+                let text = lines.iter().map(|line| line.text.clone()).collect();
+                let converted = echo_opencc::convert_batch(text, profile)
+                    .and_then(|work| work.execute())
+                    .map_err(|e| e.reason)?;
+                for (line, text) in lines.iter_mut().zip(converted) {
+                    lyrics::replace_text(line, text);
+                }
+                Ok(lines)
+            })
+            .await
+            .map_err(|_| "歌词转换失败")?
     }
 
     /// Convert lyric lines with the bundled Next OpenCC dictionaries.

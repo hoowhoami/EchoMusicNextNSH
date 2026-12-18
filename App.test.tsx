@@ -1,7 +1,7 @@
 import { test, expect, open } from 'nsh/test'
 import { shouldDismissOutside } from './src/ui/overlay'
 import { move, validOrder, editors } from './src/layout'
-import { parseLyrics, lyricIndex, nextIndex } from './src/model'
+import { lyricIndex, nextIndex } from './src/model'
 
 test('配置去重、移除失效项目、空配置回退', () => {
   expect(validOrder('cards', ['daily', 'bad', 'daily', 'fm'])).toEqual(['daily', 'fm'])
@@ -10,11 +10,13 @@ test('配置去重、移除失效项目、空配置回退', () => {
   expect(move(['fm', 'daily'], 0, -1)).toEqual(['fm', 'daily'])
 })
 test('歌词时间及队列边界', () => {
-  const lines = parseLyrics('[offset:50]\n[00:01.1][00:04.110]重唱\n[2100,300]<0,200,0>逐<200,100,0>字')
-  expect(lines.map((l) => l.text)).toEqual(['重唱', '逐字', '重唱'])
+  const lines = [
+    { time: 1.05, text: '重唱', words: [] },
+    { time: 2.05, text: '逐字', words: [{ time: 2.05, text: '逐' }, { time: 2.25, text: '字' }] },
+    { time: 4.06, text: '重唱', words: [] },
+  ]
   expect(lyricIndex(lines, 1)).toBe(-1)
   expect(lyricIndex(lines, 2.1)).toBe(1)
-  expect(lines[1].words?.[1].time).toBe(2.25)
   expect(nextIndex(1, 2, 0, 1, true)).toBe(0)
   expect(nextIndex(1, 2, 1, 1, true)).toBe(1)
   expect(nextIndex(1, 2, 3, 1, true)).toBe(-1)

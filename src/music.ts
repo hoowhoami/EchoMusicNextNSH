@@ -1,6 +1,6 @@
 import { signal, computed } from 'nsh'
 import { Music, Player } from 'noxus-native'
-import { type Track, type Line, parseLyrics, lyricIndex, nextIndex, unique } from './model'
+import { type Track, type Line, lyricIndex, nextIndex, unique } from './model'
 import { read, save, toast, go, close } from './state'
 
 export function query<T>(op: string, input: unknown = null) {
@@ -30,27 +30,8 @@ async function displayLyrics(source: Line[]) {
   lines.set(source)
   if (!source.length || lyricProfile() === 'original') return
   try {
-    const converted = await Music.convertLyrics(
-      source.map((item) => item.text),
-      lyricProfile(),
-    )
-    if (version !== lyricVersion) return
-    lines.set(
-      source.map((item, i) => {
-        const text = converted[i]
-        const chars = Array.from(text)
-        let pos = 0
-        const words =
-          chars.length === Array.from(item.text).length
-            ? item.words?.map((word) => {
-                const start = pos
-                pos += Array.from(word.text).length
-                return { ...word, text: chars.slice(start, pos).join('') }
-              })
-            : undefined
-        return { ...item, text, words }
-      }),
-    )
+    const converted = await Music.convertTimedLyrics(source, lyricProfile())
+    if (version === lyricVersion) lines.set(converted)
   } catch (e) {
     if (version === lyricVersion) toast(String(e))
   }
@@ -191,8 +172,10 @@ async function fetchLyrics(t: Track, n: number) {
     if (seq !== n) return
     if (!raw && t.path) raw = (await Player.embeddedLyrics(n)) || ''
     if (seq !== n) return
-    void displayLyrics(parseLyrics(raw))
-    lyricStatus.set(lines().length ? '' : '暂无歌词')
+    const parsed = await Music.parseLyrics(raw)
+    if (seq !== n) return
+    void displayLyrics(parsed)
+    lyricStatus.set(parsed.length ? '' : '暂无歌词')
   } catch {
     if (seq === n) lyricStatus.set('歌词加载失败')
   }

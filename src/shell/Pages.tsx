@@ -13,12 +13,14 @@ import {
   song,
   line,
   lines,
+  position,
   seek,
   lyricStatus,
   gains,
   saveSettings,
   pick,
 } from '../music'
+import { TimedLyricText } from '../ui/TimedLyricText'
 import { QualityOptions } from '../ui/QualityOptions'
 import { Home } from '../discovery/Home'
 import { Catalog } from '../discovery/Catalog'
@@ -230,13 +232,17 @@ function Lyrics() {
           >
             {(item, i) => (
               <View onPress={() => seek(item().time)} class="min-h-15.5 py-3.5 justify-center">
-                <Label
-                  text={item().text}
-                  size={line() === i() ? 25 : 22}
-                  weight={600}
-                  lines={0}
-                  color={line() === i() ? c().accent : c().secondary}
-                />
+                {line() === i() && item().words.length ? (
+                  <TimedLyricText words={item().words} seconds={position()} accent={c().accent} dim={c().secondary} />
+                ) : (
+                  <Label
+                    text={item().text}
+                    size={line() === i() ? 25 : 22}
+                    weight={600}
+                    lines={0}
+                    color={line() === i() ? c().accent : c().secondary}
+                  />
+                )}
               </View>
             )}
           </List>

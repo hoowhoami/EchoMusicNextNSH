@@ -74,32 +74,7 @@ export function nextIndex(index: number, count: number, mode: number, step: numb
 export interface Line {
   time: number
   text: string
-  words?: { time: number; text: string }[]
-}
-export function parseLyrics(raw: string): Line[] {
-  const lines: Line[] = []
-  const offset = Number(raw.match(/\[offset:([+-]?\d+)\]/i)?.[1] || 0)
-  for (const line of raw.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    const krc = line.match(/^\[(\d+),\d+\](.*)/)
-    if (krc) {
-      const time = (+krc[1] - offset) / 1000
-      const words = Array.from(krc[2].matchAll(/<(\d+),\d+,\d+>([^<]*)/g), (m) => ({
-        time: time + Number(m[1]) / 1000,
-        text: m[2],
-      }))
-      lines.push({ time, words, text: words.length ? words.map((w) => w.text).join('') : krc[2] })
-      continue
-    }
-    const stamps = /\[(\d+):(\d{1,2})(?:[.:](\d+))?\]/g
-    const text = line.replace(stamps, '').trim()
-    if (text)
-      for (const m of line.matchAll(stamps))
-        lines.push({
-          time: Number(m[1]) * 60 + Number(m[2]) + Number('0.' + (m[3] || 0)) - offset / 1000,
-          text,
-        })
-  }
-  return lines.filter((l) => l.text.trim()).sort((a, b) => a.time - b.time)
+  words: { time: number; text: string }[]
 }
 export function lyricIndex(lines: Line[], seconds: number) {
   let low = 0,
