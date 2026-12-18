@@ -18,6 +18,7 @@ pub struct LyricLine {
 const MAX_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 16_384;
+const MAX_OUTPUT_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 fn uint(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -132,6 +133,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
     let raw = raw.trim_start_matches('\u{feff}');
     let offset = offset(raw);
     let mut lines = Vec::new();
+    let mut text_bytes = 0usize;
     for line in raw.lines() {
         let line = line.trim();
         let Some((tag, after)) = bracket(line) else {
@@ -146,6 +148,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
                 words.iter().map(|word| word.text.as_str()).collect()
             };
             if !text.trim().is_empty() {
+                text_bytes = check_text_budget(text_bytes, text.len(), 1)?;
                 lines.push(LyricLine {
                     time: start / 1000.0,
                     text,
@@ -167,6 +170,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
             }
             let text = text.trim();
             if !text.is_empty() {
+                text_bytes = check_text_budget(text_bytes, text.len(), times.len())?;
                 lines.extend(times.into_iter().map(|time| LyricLine {
                     time: (time - offset) / 1000.0,
                     text: text.into(),
@@ -181,6 +185,14 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
     // Stable sorting retains the source order for simultaneous lyrics.
     lines.sort_by(|a, b| a.time.total_cmp(&b.time));
     Ok(lines)
+}
+
+fn check_text_budget(total: usize, line: usize, copies: usize) -> Result<usize, String> {
+    let bytes = total.saturating_add(line.saturating_mul(copies));
+    if bytes > MAX_OUTPUT_TEXT_BYTES {
+        return Err("歌词展开后太大".into());
+    }
+    Ok(bytes)
 }
 
 pub fn replace_text(line: &mut LyricLine, text: String) {
@@ -234,6 +246,13 @@ mod tests {
         replace_text(&mut line, "一行新歌词".into());
         assert_eq!(line.text, "一行新歌词");
         assert!(line.words.is_empty());
+    }
+
+    #[test]
+    fn bounds_expanded_text() {
+        assert!(check_text_budget(MAX_OUTPUT_TEXT_BYTES - 1, 1, 1).is_ok());
+        assert!(check_text_budget(MAX_OUTPUT_TEXT_BYTES - 1, 1, 2).is_err());
+        assert!(check_text_budget(0, usize::MAX, 2).is_err());
     }
 
     #[test]
