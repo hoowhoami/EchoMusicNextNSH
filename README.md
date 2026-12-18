@@ -57,7 +57,7 @@ nsh add nsh-icon-tabler
 - `make check` 检查 Rust、TSX 和 Rust 格式。
 - `make test` 运行 Rust 单元测试和 NSH 无窗口测试。
 - `make test-macos` 在原生窗口验证布局和交互。启动首页会请求线上推荐。
-- `make test-audio` 使用临时静音 WAV 和系统输出设备验证传输控制及结束事件，随后在 macOS 原生窗口以零音量播放内嵌歌词测试文件。
+- `make test-audio` 使用临时静音 WAV 和系统输出设备验证传输控制及结束事件，随后在 macOS 原生窗口以零音量验证内嵌歌词、OpenCC，以及独立的 24 秒静音样本配合 22 行本地 LRC 的滚动和双击跳转。
 - `make test-catalog` 使用访客身份检查在线搜索，并打印歌词、授权和发现接口的结果。内容授权受账号和曲目限制。
 
 ## 当前边界

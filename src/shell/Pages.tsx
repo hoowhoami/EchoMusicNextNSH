@@ -276,6 +276,7 @@ function Lyrics() {
       <View class="flex-1 self-stretch">
         {lines().length ? (
           <List
+            testID="lyric-viewport"
             each={lines()}
             ref={(v) => (list = v)}
             initialScrollIndex={Math.max(0, line())}
