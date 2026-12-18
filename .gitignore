@@ -29,6 +29,18 @@ go.work.sum
 # env file
 .env
 
+# Application output and private local profiles
+/build/
+/.local/
+/resources/engines/
+
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Other
+.planning
+
+# Native Shell
+.nsh/
+target/

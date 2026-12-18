@@ -1,0 +1,20 @@
+[package]
+name = "noxus-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.10.0"
+echo-api = { path = "../echo/crates/echo-api" }
+echo-audio = { path = "../echo/crates/echo-audio" }
+echo-opencc = { path = "../echo/crates/echo-opencc" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+flate2 = "1"
+rfd = "0.17"
+lofty = "0.24"
