@@ -3,12 +3,16 @@ use nsh_core::prelude::*;
 #[derive(JsObject)]
 pub struct LyricWord {
     pub time: f64,
+    /// Authored duration in seconds; zero when the source provides none.
+    pub duration: f64,
     pub text: String,
 }
 
 #[derive(JsObject)]
 pub struct LyricLine {
     pub time: f64,
+    /// Authored duration in seconds; zero when the source provides none.
+    pub duration: f64,
     pub text: String,
     pub words: Vec<LyricWord>,
 }
@@ -72,10 +76,11 @@ fn lrc_ms(tag: &str) -> Option<f64> {
     Some(millis as f64 + fractional_ms)
 }
 
-fn krc_stamp(tag: &str) -> Option<u64> {
+fn krc_stamp(tag: &str) -> Option<(u64, u64)> {
     let (start, duration) = tag.split_once(',')?;
     let start = uint(start)?;
-    (start <= MAX_MS && uint(duration)? <= MAX_MS).then_some(start)
+    let duration = uint(duration)?;
+    (start <= MAX_MS && duration <= MAX_MS).then_some((start, duration))
 }
 
 fn krc_words(text: &str, line_ms: f64) -> Vec<LyricWord> {
@@ -99,26 +104,36 @@ fn krc_words(text: &str, line_ms: f64) -> Vec<LyricWord> {
         let Some(delay) = uint(delay).filter(|d| *d <= MAX_MS) else {
             continue;
         };
-        if uint(duration).is_none() || uint(flag).is_none() || values.next().is_some() {
+        let Some(duration) = uint(duration).filter(|d| *d <= MAX_MS) else {
+            continue;
+        };
+        if uint(flag).is_none() || values.next().is_some() {
             continue;
         }
-        marks.push((index, start + end + 1, (line_ms + delay as f64) / 1000.0));
+        marks.push((
+            index,
+            start + end + 1,
+            (line_ms + delay as f64) / 1000.0,
+            duration as f64 / 1000.0,
+        ));
     }
 
     let mut words = Vec::with_capacity(marks.len());
-    if let Some(&(first, _, _)) = marks.first()
+    if let Some(&(first, _, _, _)) = marks.first()
         && first > 0
     {
         words.push(LyricWord {
             time: line_ms / 1000.0,
+            duration: 0.0,
             text: text[..first].into(),
         });
     }
-    for (i, &(_, start, time)) in marks.iter().enumerate() {
+    for (i, &(_, start, time, duration)) in marks.iter().enumerate() {
         let end = marks.get(i + 1).map_or(text.len(), |m| m.0);
         if start < end {
             words.push(LyricWord {
                 time,
+                duration,
                 text: text[start..end].into(),
             });
         }
@@ -139,7 +154,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
         let Some((tag, after)) = bracket(line) else {
             continue;
         };
-        if let Some(start) = krc_stamp(tag) {
+        if let Some((start, duration)) = krc_stamp(tag) {
             let start = start as f64 - offset;
             let words = krc_words(after, start);
             let text = if words.is_empty() {
@@ -151,6 +166,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
                 text_bytes = check_text_budget(text_bytes, text.len(), 1)?;
                 lines.push(LyricLine {
                     time: start / 1000.0,
+                    duration: duration as f64 / 1000.0,
                     text,
                     words,
                 });
@@ -173,6 +189,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
                 text_bytes = check_text_budget(text_bytes, text.len(), times.len())?;
                 lines.extend(times.into_iter().map(|time| LyricLine {
                     time: (time - offset) / 1000.0,
+                    duration: 0.0,
                     text: text.into(),
                     words: Vec::new(),
                 }));
@@ -246,6 +263,30 @@ mod tests {
         replace_text(&mut line, "一行新歌词".into());
         assert_eq!(line.text, "一行新歌词");
         assert!(line.words.is_empty());
+    }
+
+    #[test]
+    fn keeps_word_durations_independent_of_onsets_through_conversion() {
+        let mut short = parse("[1000,1000]<0,250,0>試<500,500,0>驗")
+            .unwrap()
+            .remove(0);
+        let mut long = parse("[1000,1000]<0,500,0>試<500,500,0>驗")
+            .unwrap()
+            .remove(0);
+        for line in [&mut short, &mut long] {
+            replace_text(line, "试验".into());
+            assert_eq!(line.duration, 1.0);
+            assert_eq!(line.words[0].time, 1.0);
+            assert_eq!(line.words[1].time, 1.5);
+            assert_eq!(line.words[1].duration, 0.5);
+        }
+        let fill = |word: &LyricWord| ((1.375 - word.time) / word.duration).clamp(0.0, 1.0);
+        assert_eq!((fill(&short.words[0]), fill(&long.words[0])), (1.0, 0.75));
+        assert_eq!(fill(&long.words[1]), 0.0);
+        replace_text(&mut short, "文字长度改变".into());
+        assert!(short.words.is_empty());
+        assert_eq!(short.duration, 1.0);
+        assert_eq!(parse("[00:01]无时长").unwrap()[0].duration, 0.0);
     }
 
     #[test]

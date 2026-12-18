@@ -11,9 +11,14 @@ test('配置去重、移除失效项目、空配置回退', () => {
 })
 test('歌词时间及队列边界', () => {
   const lines = [
-    { time: 1.05, text: '重唱', words: [] },
-    { time: 2.05, text: '逐字', words: [{ time: 2.05, text: '逐' }, { time: 2.25, text: '字' }] },
-    { time: 4.06, text: '重唱', words: [] },
+    { time: 1.05, duration: 0, text: '重唱', words: [] },
+    {
+      time: 2.05,
+      duration: 0.3,
+      text: '逐字',
+      words: [{ time: 2.05, duration: 0.2, text: '逐' }, { time: 2.25, duration: 0.1, text: '字' }],
+    },
+    { time: 4.06, duration: 0, text: '重唱', words: [] },
   ]
   expect(lyricIndex(lines, 1)).toBe(-1)
   expect(lyricIndex(lines, 2.1)).toBe(1)

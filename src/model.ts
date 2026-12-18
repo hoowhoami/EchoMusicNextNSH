@@ -73,8 +73,9 @@ export function nextIndex(index: number, count: number, mode: number, step: numb
 }
 export interface Line {
   time: number
+  duration: number
   text: string
-  words: { time: number; text: string }[]
+  words: { time: number; duration: number; text: string }[]
 }
 export function lyricIndex(lines: Line[], seconds: number) {
   let low = 0,
