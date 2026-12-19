@@ -1,7 +1,8 @@
 import { test, expect, open } from 'nsh/test'
 
 // Exercise the same NSH methods as the player bar and the lyric page.
-// This is Next's synthetic metadata fixture. Keep the engine output muted.
+// Keep the engine output muted and show only the account-gated guest FM card,
+// so the homepage does not request unrelated recommendations.
 test('本地播放、内嵌歌词和 OpenCC', async () => {
   const track = {
     path: 'ext/echo/crates/echo-audio/tests/fixtures/embedded-metadata.flac',
@@ -26,7 +27,11 @@ test('本地播放、内嵌歌词和 OpenCC', async () => {
   const app = await open('./App.tsx', {
     width: 1150,
     height: 750,
-    storage: { 'noxus.queue': JSON.stringify([track]), 'noxus.playback': JSON.stringify(playback) },
+    storage: {
+      'noxus.cards': '["fm"]',
+      'noxus.queue': JSON.stringify([track]),
+      'noxus.playback': JSON.stringify(playback),
+    },
   })
   await app.waitFor('manage')
   await app.press('quality')
@@ -66,7 +71,11 @@ test('歌词滚动后单击不跳转，双击按原始时间恢复播放', async
   const app = await open('./App.tsx', {
     width: 1150,
     height: 750,
-    storage: { 'noxus.queue': JSON.stringify([track]), 'noxus.playback': JSON.stringify(playback) },
+    storage: {
+      'noxus.cards': '["fm"]',
+      'noxus.queue': JSON.stringify([track]),
+      'noxus.playback': JSON.stringify(playback),
+    },
   })
   await app.waitFor('manage')
   await app.press('play')
