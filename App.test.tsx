@@ -10,18 +10,9 @@ test('配置去重、移除失效项目、空配置回退', () => {
   expect(move(['fm', 'daily'], 0, -1)).toEqual(['fm', 'daily'])
 })
 test('歌词时间及队列边界', () => {
-  const lines = [
-    { time: 1.05, duration: 0, text: '重唱', words: [] },
-    {
-      time: 2.05,
-      duration: 0.3,
-      text: '逐字',
-      words: [{ time: 2.05, duration: 0.2, text: '逐' }, { time: 2.25, duration: 0.1, text: '字' }],
-    },
-    { time: 4.06, duration: 0, text: '重唱', words: [] },
-  ]
+  const lines = [{ time: 1.15 }, { time: 2.15 }, { time: 4.16 }]
   expect(lyricIndex(lines, 1)).toBe(-1)
-  expect(lyricIndex(lines, 2.1)).toBe(1)
+  expect(lyricIndex(lines, 2.2)).toBe(1)
   expect(nextIndex(1, 2, 0, 1, true)).toBe(0)
   expect(nextIndex(1, 2, 1, 1, true)).toBe(1)
   expect(nextIndex(1, 2, 3, 1, true)).toBe(-1)

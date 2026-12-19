@@ -2,7 +2,10 @@ use nsh_core::prelude::*;
 
 #[derive(JsObject)]
 pub struct LyricWord {
+    /// Display onset, in seconds.
     pub time: f64,
+    /// Original singing onset, before any display offset.
+    pub authored_time: f64,
     /// Authored duration in seconds; zero when the source provides none.
     pub duration: f64,
     pub text: String,
@@ -10,11 +13,29 @@ pub struct LyricWord {
 
 #[derive(JsObject)]
 pub struct LyricLine {
+    /// Display onset, in seconds.
     pub time: f64,
+    pub authored_time: f64,
+    pub authored_offset: f64,
+    /// Original onset of the first timed word, or the authored row start.
+    pub seek_time: f64,
     /// Authored duration in seconds; zero when the source provides none.
     pub duration: f64,
     pub text: String,
     pub words: Vec<LyricWord>,
+}
+
+impl LyricLine {
+    fn apply_display_offset(&mut self, earlier_seconds: f64) {
+        // Preserve the parser's microsecond precision without placing an
+        // exact cue just beyond the playhead due to float addition.
+        let delta = self.authored_offset - earlier_seconds;
+        let displayed = |time: f64| ((time + delta) * 1_000_000.0).round() / 1_000_000.0;
+        self.time = displayed(self.authored_time);
+        for word in &mut self.words {
+            word.time = displayed(word.authored_time);
+        }
+    }
 }
 
 // Keep timestamp parsing bounded before doing arithmetic. This is longer than the
@@ -83,7 +104,7 @@ fn krc_stamp(tag: &str) -> Option<(u64, u64)> {
     (start <= MAX_MS && duration <= MAX_MS).then_some((start, duration))
 }
 
-fn krc_words(text: &str, line_ms: f64) -> Vec<LyricWord> {
+fn krc_words(text: &str, line_ms: f64) -> (Vec<LyricWord>, Option<f64>) {
     let mut marks = Vec::new();
     // Inspect each '<' once. An unrelated bracket in the lyric remains text.
     for (index, part) in text.match_indices('<') {
@@ -119,11 +140,13 @@ fn krc_words(text: &str, line_ms: f64) -> Vec<LyricWord> {
     }
 
     let mut words = Vec::with_capacity(marks.len());
+    let mut first_sung = None;
     if let Some(&(first, _, _, _)) = marks.first()
         && first > 0
     {
         words.push(LyricWord {
             time: line_ms / 1000.0,
+            authored_time: line_ms / 1000.0,
             duration: 0.0,
             text: text[..first].into(),
         });
@@ -131,14 +154,16 @@ fn krc_words(text: &str, line_ms: f64) -> Vec<LyricWord> {
     for (i, &(_, start, time, duration)) in marks.iter().enumerate() {
         let end = marks.get(i + 1).map_or(text.len(), |m| m.0);
         if start < end {
+            first_sung.get_or_insert(time);
             words.push(LyricWord {
                 time,
+                authored_time: time,
                 duration,
                 text: text[start..end].into(),
             });
         }
     }
-    words
+    (words, first_sung)
 }
 
 pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
@@ -146,7 +171,7 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
         return Err("歌词文件太大".into());
     }
     let raw = raw.trim_start_matches('\u{feff}');
-    let offset = offset(raw);
+    let authored_offset = offset(raw) / 1000.0;
     let mut lines = Vec::new();
     let mut text_bytes = 0usize;
     for line in raw.lines() {
@@ -155,8 +180,8 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
             continue;
         };
         if let Some((start, duration)) = krc_stamp(tag) {
-            let start = start as f64 - offset;
-            let words = krc_words(after, start);
+            let (words, first_sung) = krc_words(after, start as f64);
+            let authored_time = start as f64 / 1000.0;
             let text = if words.is_empty() {
                 after.to_owned()
             } else {
@@ -165,7 +190,10 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
             if !text.trim().is_empty() {
                 text_bytes = check_text_budget(text_bytes, text.len(), 1)?;
                 lines.push(LyricLine {
-                    time: start / 1000.0,
+                    time: authored_time,
+                    authored_time,
+                    authored_offset,
+                    seek_time: first_sung.unwrap_or(authored_time),
                     duration: duration as f64 / 1000.0,
                     text,
                     words,
@@ -188,7 +216,10 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
             if !text.is_empty() {
                 text_bytes = check_text_budget(text_bytes, text.len(), times.len())?;
                 lines.extend(times.into_iter().map(|time| LyricLine {
-                    time: (time - offset) / 1000.0,
+                    time: time / 1000.0,
+                    authored_time: time / 1000.0,
+                    authored_offset,
+                    seek_time: time / 1000.0,
                     duration: 0.0,
                     text: text.into(),
                     words: Vec::new(),
@@ -198,6 +229,9 @@ pub fn parse(raw: &str) -> Result<Vec<LyricLine>, String> {
         if lines.len() > MAX_LINES {
             return Err("歌词行数过多".into());
         }
+    }
+    for line in &mut lines {
+        line.apply_display_offset(0.0);
     }
     // Stable sorting retains the source order for simultaneous lyrics.
     lines.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -242,8 +276,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["重唱", "逐字", "重唱"]
         );
-        assert_eq!(lines[0].time, 1.05);
-        assert_eq!(lines[1].words[1].time, 2.25);
+        assert_eq!(lines[0].time, 1.15);
+        assert_eq!(lines[1].words[1].time, 2.35);
+        assert_eq!(lines[0].seek_time, 1.1);
+    }
+
+    #[test]
+    fn next_document_krc_11_separates_display_offset_and_seek() {
+        let mut line = parse("[offset:-250]\n[1000,200]<0,100,0>A<100,100,0>B")
+            .unwrap()
+            .remove(0);
+        assert_eq!(line.authored_time, 1.0);
+        assert_eq!(line.time, 0.75);
+        assert_eq!(line.words[0].time, 0.75);
+        assert_eq!(line.seek_time, 1.0);
+        line.apply_display_offset(0.1);
+        assert_eq!(line.time, 0.65);
+        assert_eq!(line.words[0].time, 0.65);
+        assert_eq!(line.seek_time, 1.0);
+        line.apply_display_offset(0.0);
+        assert_eq!(line.time, 0.75);
+    }
+
+    #[test]
+    fn double_click_targets_the_first_sung_word_even_after_text_conversion() {
+        let mut line = parse("[offset:100]\n[1000,500]<200,300,0>字")
+            .unwrap()
+            .remove(0);
+        assert_eq!(line.time, 1.1);
+        assert_eq!(line.seek_time, 1.2);
+        replace_text(&mut line, "两个字".into());
+        assert!(line.words.is_empty());
+        assert_eq!(line.seek_time, 1.2);
     }
 
     #[test]

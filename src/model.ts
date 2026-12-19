@@ -73,11 +73,14 @@ export function nextIndex(index: number, count: number, mode: number, step: numb
 }
 export interface Line {
   time: number
+  authoredTime: number
+  authoredOffset: number
+  seekTime: number
   duration: number
   text: string
-  words: { time: number; duration: number; text: string }[]
+  words: { time: number; authoredTime: number; duration: number; text: string }[]
 }
-export function lyricIndex(lines: Line[], seconds: number) {
+export function lyricIndex(lines: readonly Pick<Line, 'time'>[], seconds: number) {
   let low = 0,
     high = lines.length
   while (low < high) {

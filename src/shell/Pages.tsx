@@ -295,7 +295,7 @@ function Lyrics() {
             {(item, i) => (
               <View
                 onPress={({ clickCount }) => {
-                  if (clickCount === 2 || clickCount === 0) void jumpToLyric(item().time)
+                  if (clickCount === 2 || clickCount === 0) void jumpToLyric(item().seekTime)
                 }}
                 role="button"
                 accessibilityLabel={item().text}

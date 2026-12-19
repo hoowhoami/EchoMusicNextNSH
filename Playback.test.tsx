@@ -42,7 +42,7 @@ test('本地播放、内嵌歌词和 OpenCC', async () => {
   expect(JSON.parse(app.storage()['noxus.playback']).quality).toBe('flac')
 })
 
-test('歌词滚动后单击不跳转，双击跳转并恢复播放', async () => {
+test('歌词滚动后单击不跳转，双击按原始时间恢复播放', async () => {
   const track = {
     path: 'tests/fixtures/lyric-navigation.flac',
     title: '歌词导航静音样本',
@@ -77,6 +77,7 @@ test('歌词滚动后单击不跳转，双击跳转并恢复播放', async () =>
   await app.waitUntil(() => app.count('播放') > 0)
 
   await app.scroll('lyric-viewport', 340)
+  // LRC shows this cue 2.5 s earlier, but the seek must still target 12.20 s.
   const target = '静音测试第 13 行'
   await app.press(target)
   expect(app.count('播放')).toBeGreaterThan(0)
