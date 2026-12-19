@@ -236,38 +236,42 @@ export function skip(step: number, auto = false) {
   start(queue(), i)
 }
 async function seekOnTrack(time: number, n: number) {
-  if (loading() || !Number.isFinite(time)) return false
+  if (loading() || !Number.isFinite(time)) return 0
   const value = Math.min(duration(), Math.max(0, time))
+  const request = Player.beginSeek()
   try {
-    if (loaded) await Player.seek(n, value)
-    if (n !== seq) return false
+    if (loaded && !(await Player.seek(n, request, value))) return 0
+    if (n !== seq || !Player.isSeekCurrent(request)) return 0
     clockRevision++
     position.set(value)
     checkpoint()
-    return true
+    return request
   } catch (e) {
-    if (n === seq) toast(String(e))
-    return false
+    if (n === seq && Player.isSeekCurrent(request)) toast(String(e))
+    return 0
   }
 }
 export async function seek(time: number) {
   await seekOnTrack(time, seq)
 }
+// Whether the viewport may follow the new position, not whether playback resumed.
 export async function seekLyric(time: number) {
   if (!loaded) return false
   const n = seq
   const resume = !playing()
-  if (!(await seekOnTrack(time, n)) || n !== seq) return false
+  const request = await seekOnTrack(time, n)
+  const current = () => n === seq && Player.isSeekCurrent(request)
+  if (!request || !current()) return false
   if (resume && !playing()) {
     try {
-      await Player.play(n)
-      if (n !== seq) return false
+      const resumed = await Player.resumeSeek(n, request)
+      if (!resumed || !current()) return false
       playing.set(true)
     } catch (e) {
-      if (n === seq) toast(String(e))
+      if (current()) toast(String(e))
     }
   }
-  return n === seq
+  return current()
 }
 export async function tick() {
   if (checking) return

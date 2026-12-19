@@ -11,10 +11,39 @@ use std::{
 };
 
 static CURRENT: AtomicU32 = AtomicU32::new(0);
+static SEEK_REQUESTS: SeekRequests = SeekRequests(AtomicU32::new(0));
 static ENDED: AtomicU32 = AtomicU32::new(0);
 static FAILED: AtomicU32 = AtomicU32::new(0);
 static READY: OnceLock<Result<(), String>> = OnceLock::new();
 static TRANSPORT: Mutex<()> = Mutex::new(());
+
+struct SeekRequests(AtomicU32);
+
+impl SeekRequests {
+    fn admit(&self) -> u32 {
+        loop {
+            let id = self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn owns(&self, id: u32) -> bool {
+        id != 0 && self.0.load(Ordering::Acquire) == id
+    }
+
+    fn run(&self, id: u32, work: impl FnOnce() -> audio::Result<()>) -> audio::Result<bool> {
+        if !self.owns(id) {
+            return Ok(false);
+        }
+        let result = work();
+        if !self.owns(id) {
+            return Ok(false);
+        }
+        result.map(|()| true)
+    }
+}
 
 fn initialize() -> Result<(), String> {
     audio::initialize(None).map_err(|e| e.reason)?;
@@ -96,6 +125,7 @@ pub struct Player;
 impl Player {
     /// Invalidate outstanding source requests before starting a new selection.
     pub fn select(seq: u32) {
+        SEEK_REQUESTS.admit();
         CURRENT.store(seq, Ordering::Release);
         if READY.get().is_some() {
             let _ = audio::cancel_source_replacement();
@@ -141,9 +171,27 @@ impl Player {
     pub async fn stop(seq: u32) -> Result<(), String> {
         run(seq, || audio::stop().execute()).await
     }
-    /// Seek to a position in seconds.
-    pub async fn seek(seq: u32, seconds: f64) -> Result<(), String> {
-        run(seq, move || audio::seek(seconds).execute()).await
+    /// Claim the latest seek before starting any asynchronous transport work.
+    pub fn begin_seek() -> u32 {
+        SEEK_REQUESTS.admit()
+    }
+    /// Whether a seek may still publish its result on the current timeline.
+    pub fn is_seek_current(request: u32) -> bool {
+        SEEK_REQUESTS.owns(request)
+    }
+    /// Seek in seconds. False means a newer seek superseded this command.
+    pub async fn seek(seq: u32, request: u32, seconds: f64) -> Result<bool, String> {
+        run(seq, move || {
+            SEEK_REQUESTS.run(request, || audio::seek(seconds).execute())
+        })
+        .await
+    }
+    /// Resume playback only for the active lyric seek request.
+    pub async fn resume_seek(seq: u32, request: u32) -> Result<bool, String> {
+        run(seq, move || {
+            SEEK_REQUESTS.run(request, || audio::play().execute())
+        })
+        .await
     }
     /// Set the output volume in percent.
     pub async fn volume(percent: f64) -> Result<(), String> {
@@ -258,6 +306,25 @@ mod tests {
     use std::{fs, thread, time::Duration};
 
     #[test]
+    fn latest_seek_claims_execution_and_completion() {
+        let requests = SeekRequests(AtomicU32::new(0));
+        let first = requests.admit();
+        let second = requests.admit();
+        assert!(
+            !requests
+                .run(first, || panic!("obsolete seek executed"))
+                .unwrap()
+        );
+        assert!(requests.run(second, || Ok(())).unwrap());
+        let result = requests.run(second, || {
+            requests.admit();
+            Err(audio::EngineError::from_reason("obsolete seek failed"))
+        });
+        assert!(!result.unwrap());
+        assert!(!requests.owns(second));
+    }
+
+    #[test]
     #[ignore = "opens the system audio device with digital silence"]
     fn silent_transport() {
         let path = std::env::temp_dir().join(format!("{}.wav", uuid::Uuid::new_v4()));
@@ -310,7 +377,7 @@ mod tests {
             );
             Player::pause(7).await.unwrap();
             assert!(audio::get_state().unwrap().paused);
-            Player::seek(7, 1.8).await.unwrap();
+            assert!(Player::seek(7, Player::begin_seek(), 1.8).await.unwrap());
             Player::speed(1.25).await.unwrap();
             Player::equalizer(vec![0.; 10]).await.unwrap();
             Player::play(7).await.unwrap();
