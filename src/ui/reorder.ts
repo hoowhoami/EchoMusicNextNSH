@@ -10,7 +10,7 @@ import {
 import { lift, standard } from './motion'
 
 export interface Viewport {
-  ref?: ScrollRef
+  ref?: Pick<ScrollRef, 'measure' | 'scrollTo'>
   offset: number
 }
 
@@ -23,7 +23,7 @@ export function displacement(from: number, to: number, row: number) {
 // EchoListReorder uses a floating row, a destination slot and displaced
 // siblings. Hold the original order until the landing animation completes.
 export function reorder(
-  count: number,
+  count: number | (() => number),
   stride: number,
   commit: (from: number, to: number) => void,
   viewport?: Viewport,
@@ -32,12 +32,17 @@ export function reorder(
   const from = signal(-1),
     target = signal(-1)
   const slot = createAnimatedValue(0)
-  const rows = Array.from({ length: count }, () => ({
+  // Virtual lists share a single floating row. Only mounted cells compute
+  // their displacement, regardless of the number of tracks in the queue.
+  const virtual = typeof count === 'function'
+  const size = () => (typeof count === 'function' ? count() : count)
+  const rows = Array.from({ length: virtual ? 1 : size() }, () => ({
     offset: createAnimatedValue(0),
     scale: createAnimatedValue(1),
     scroll: createAnimatedValue(0),
   }))
-  let generation = 0,
+  let disposed = false,
+    generation = 0,
     frame: number | undefined,
     settling = false
   let lastScroll = 0,
@@ -63,13 +68,14 @@ export function reorder(
     if (old === to) return
     target.set(to)
     void animate(slot, to * stride)
+    if (virtual) return
     rows.forEach((row, i) => {
       const delta = displacement(source, to, i)
       if (delta !== displacement(source, old, i)) void animate(row.offset, delta * stride)
     })
   }
   function destination(y: number) {
-    return Math.max(0, Math.min(count - 1, from() + Math.round(y / stride)))
+    return Math.max(0, Math.min(size() - 1, from() + Math.round(y / stride)))
   }
   function scrollEdge(y: number, time: number) {
     if (!viewport?.ref || height <= 0) return
@@ -92,12 +98,12 @@ export function reorder(
   // gesture to update the destination and scroll near the viewport edges.
   function sample(token: number, index: number) {
     frame = requestAnimationFrame(async (time) => {
-      const y = await rows[index].offset.getValue()
+      const y = await rows[virtual ? 0 : index].offset.getValue()
       if (token !== generation || settling) return
       scrollEdge(y, time)
       const scroll = (viewport?.offset ?? 0) - initialScroll
       if (scroll !== lastScroll) {
-        rows[index].scroll.set(scroll)
+        rows[virtual ? 0 : index].scroll.set(scroll)
         lastScroll = scroll
       }
       preview(destination(y + scroll))
@@ -105,7 +111,7 @@ export function reorder(
     })
   }
   function begin(i: number, event: PanEvent) {
-    if (from() !== -1) return
+    if (disposed || from() !== -1) return
     const token = ++generation
     origin = event.origin.y
     lastScroll = 0
@@ -119,29 +125,29 @@ export function reorder(
     slot.set(i * stride)
     target.set(i)
     from.set(i)
-    void animate(rows[i].scale, 1.015, lift)
+    void animate(rows[virtual ? 0 : i].scale, 1.015, lift)
     sample(token, i)
   }
   async function end(i: number, event: PanEvent) {
-    if (i !== from() || settling) return
+    if (disposed || i < 0 || i !== from() || settling) return
     settling = true
     const token = ++generation
     cancelAnimationFrame(frame)
-    const row = rows[i],
+    const row = rows[virtual ? 0 : i],
       scroll = (viewport?.offset ?? 0) - initialScroll
     const delta = event.translation[axis] + scroll
     const outside =
       axis === 'x' &&
       (Math.abs(event.translation.y) > 17 ||
         i * stride + delta < -stride / 2 ||
-        i * stride + delta >= (count - 0.5) * stride)
+        i * stride + delta >= (size() - 0.5) * stride)
     const to = event.cancelled || outside ? i : destination(delta)
     preview(to)
     row.scroll.set(scroll)
     await Promise.all([animate(row.offset, (to - i) * stride - scroll), animate(row.scale, 1)])
     if (token !== generation) return
     if (i !== to) commit(i, to)
-    else {
+    if (virtual || i === to) {
       row.scroll.set(0)
       row.offset.set(0)
     }
@@ -150,6 +156,7 @@ export function reorder(
     settling = false
   }
   cleanup(() => {
+    disposed = true
     generation++
     cancelAnimationFrame(frame)
   })

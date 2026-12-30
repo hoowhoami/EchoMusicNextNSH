@@ -140,7 +140,7 @@ pub(crate) fn attach_restarted_decoder(
         session.shared.set_preferred_output_sample_format(
             config.resolve_output_sample_format(source_sample_format),
         );
-        session.shared.bind_interrupt(decoder.interrupt_handle());
+        session.shared.bind_interrupt(decoder.decoder_interrupt());
         let (decode_thread, decode_commands) =
             decoder::spawn_decode_worker(decoder, session.shared.clone(), generation)
                 .map_err(crate::EngineError::from_reason)?;
@@ -411,6 +411,34 @@ fn prepare_reopen_seek_plan(previous: &SeekPlan, position: f64) -> crate::Result
     })
 }
 
+// Independent filter queues can contain different amounts of old-tempo PCM.
+// Start all lanes at the same source frame when a speed change commits. Issue
+// the request on the dispatcher so a later user seek/load always supersedes it.
+pub(super) fn apply_with_tempo_sync(
+    name: &'static str,
+    apply: impl FnOnce(&mut PlayerRuntime) -> crate::Result<()> + Send + 'static,
+) -> crate::Result<()> {
+    let pending = call_core_command(name, move |runtime| {
+        let before = runtime.dsp_settings.speed;
+        apply(runtime)?;
+        if before == runtime.dsp_settings.speed || runtime.seek_restore_paused.is_some() {
+            return Ok(None);
+        }
+        Ok(runtime
+            .session
+            .as_ref()
+            .filter(|s| s.shared.lanes.get().is_some())
+            .map(|s| SeekTask {
+                position: s.shared.position_secs(),
+                request_seq: next_seek_request_seq(),
+            }))
+    })?;
+    if let Some(mut task) = pending {
+        task.compute()?;
+    }
+    Ok(())
+}
+
 impl Command for SeekTask {
     type Output = ();
 
@@ -465,6 +493,13 @@ impl Command for SeekTask {
             return Ok(());
         };
 
+        if let Err(error) = crate::multitrack::seek_auxiliaries(&plan, position) {
+            if !is_seek_plan_current(&plan)? {
+                return Ok(());
+            }
+            mark_seek_plan_failed(&plan)?;
+            return Err(error);
+        }
         if try_seek_current_decoder(&plan, position)? {
             return Ok(());
         }
@@ -503,6 +538,7 @@ pub fn seek(time: f64) -> Work<SeekTask> {
     if RUNTIME_READY.load(Ordering::Acquire) {
         let _ = call_core_command("prioritize-user-seek", move |runtime| {
             if is_latest_seek_request_seq(request_seq) {
+                runtime.cancel_pending_lane_attachment();
                 runtime.cancel_pending_gapless_prepare();
                 retire_prepared_next_background(runtime.prepared_next.take(), "seek-request");
                 runtime.armed_transition_request = None;

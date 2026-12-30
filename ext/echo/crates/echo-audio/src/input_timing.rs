@@ -44,11 +44,23 @@ impl InputTiming {
         result
     }
     pub fn stage(&self, stage: &'static str) {
+        self.write(2, stage, "");
+    }
+
+    pub fn transport_stage(&self, level: u32, stage: &'static str, detail: &str) {
+        self.write(
+            level,
+            stage,
+            &format!(" {}{detail}", self.budget.diagnostic()),
+        );
+    }
+
+    fn write(&self, level: u32, stage: &'static str, detail: &str) {
         echo_log::write(
-            2,
+            level,
             "native.playback.input",
             format!(
-                "input={} sequence={} stage={} elapsed_ms={}",
+                "input={} sequence={} stage={} elapsed_ms={}{detail}",
                 self.id,
                 self.sequence,
                 stage,
@@ -56,6 +68,15 @@ impl InputTiming {
             ),
         );
     }
+    /// FFmpeg 探测可能吞掉底层超时并返回成功或 EOF，不能据此认领一个死亡读者。
+    pub(crate) fn check_startup_budget(&self) -> Result<(), String> {
+        if self.budget.active() && self.budget.remaining().is_zero() {
+            Err("audio input startup network budget exhausted before first PCM".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn first_pcm(&self) {
         if !self.first_pcm.swap(true, Ordering::AcqRel) {
             self.budget.complete();

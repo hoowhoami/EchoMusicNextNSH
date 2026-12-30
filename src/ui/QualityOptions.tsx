@@ -1,19 +1,38 @@
 import { quality, saveSettings } from '../music'
-import { toast } from '../state'
-import { Options } from './Library'
-
-const levels = ['standard', 'higher', 'flac', 'hi_res']
-const labels = ['标准', '高品', '无损', 'Hi-Res']
+import { availableLevels } from '../shell/quality'
+import { engine, setEngine } from '../shell/enginePreferences'
+import { PreferenceRow, Rule } from '../shell/PreferenceRow'
+import { PopupSwitch } from '../shell/PopupControls'
+import { Select } from './Select'
 export function QualityOptions() {
+  function change(v: string) {
+    quality.set(v)
+    saveSettings()
+  }
   return (
-    <Options
-      labels={labels}
-      value={labels[levels.indexOf(quality())]}
-      change={(label) => {
-        quality.set(levels[labels.indexOf(label)])
-        saveSettings()
-        toast('下次加载歌曲时生效')
-      }}
-    />
+    <>
+      <PreferenceRow title="默认音质" hint="与播放栏同步。自动降低音质时保留你的选择。">
+        <Select
+          id="default-quality"
+          title="默认音质"
+          width={180}
+          value={quality()}
+          choices={availableLevels(engine().viper).map(([id, , , , label]) => ({ id, label }))}
+          change={change}
+        />
+      </PreferenceRow>
+      <Rule />
+      <PreferenceRow title="开启蝰蛇音质" hint="显示蝰蛇母带、超清和全景声，仍需歌曲支持及对应权益">
+        <PopupSwitch
+          id="viper-enabled"
+          label="开启蝰蛇音质"
+          checked={engine().viper}
+          change={(v) => {
+            if (!v && quality().startsWith('viper_')) change('standard')
+            void setEngine({ viper: v })
+          }}
+        />
+      </PreferenceRow>
+    </>
   )
 }

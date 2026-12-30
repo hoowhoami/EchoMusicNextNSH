@@ -1,6 +1,8 @@
-import { signal, View, Scroll, type ViewRef, type JSX, type ViewStyle } from 'nsh'
+import { Dialog } from './Surface'
+import { scrollTheme } from './Page'
+import { signal, View, Scroll, windowSize, type ViewRef, type JSX, type ViewStyle } from 'nsh'
 import { editors, move, type Editor, type Entry } from '../layout'
-import { close, layout, setOrder, hiddenEntries, toggleHidden, setHidden, go } from '../state'
+import { popup, close, layout, setOrder, hiddenEntries, toggleHidden, setHidden, go } from '../state'
 import { Button, Icon, IconButton, Label, Panel, Scroller } from './controls'
 import { metrics as m, palette as c } from './theme'
 import { reorder, type Viewport } from './reorder'
@@ -90,7 +92,10 @@ function Entries(p: EntryProps) {
   function render(order: string[]) {
     const height = p.name === 'cards' ? m.option : 40
     const gap = p.name === 'cards' ? m.optionGap : 3
-    const commit = (from: number, to: number) => setOrder(p.name, move(order, from, to))
+    const commit = (from: number, to: number) => {
+      if (p.name === 'cards' && popup() !== 'cards') return
+      setOrder(p.name, move(order, from, to))
+    }
     const drag =
       p.candidates || order.length < 2 ? undefined : reorder(order.length, height + gap, commit, p.viewport)
     return (
@@ -136,6 +141,7 @@ function OrderScroll(p: { id?: string; content: ViewStyle; children: (viewport: 
   const viewport: Viewport = { offset: 0 }
   return (
     <Scroll
+      scrollbar={scrollTheme()}
       testID={p.id}
       ref={(v) => (viewport.ref = v)}
       class="flex-1 min-h-0"
@@ -165,6 +171,11 @@ function EntryColumns(p: { name: 'shortcuts' | 'library' }) {
 type OrderProps = { name: Editor; anchor: ViewRef; defaults?: { key: string; label: string }[] }
 function SidebarEditor(p: OrderProps) {
   const global = p.name === 'groups'
+  const editorWidth = () => {
+    const beside = windowSize().width - m.sidebar - 24
+    const preferred = global ? 620 : 640
+    return beside >= 320 ? Math.min(preferred, beside) : preferred
+  }
   const tab = signal<Editor | 'defaults'>(p.name)
   const tips = {
     groups: '拖动分组调整位置，点击眼睛图标切换显示。',
@@ -189,7 +200,7 @@ function SidebarEditor(p: OrderProps) {
       align={global ? 'end' : 'start'}
       title={global ? '侧栏布局' : '编辑' + editors[p.name].title}
       action={<Button small label="恢复默认" press={reset} />}
-      width={global ? 620 : 640}
+      width={editorWidth()}
       height={global ? 360 : p.name === 'shortcuts' ? 580 : 370}
     >
       {global && (
@@ -208,12 +219,12 @@ function SidebarEditor(p: OrderProps) {
       )}
       <Label size={12} color={c().secondary} text={tips[tab()]} />
       {tab() === 'groups' && (
-        <Scroller>
+        <Scroller bleed={16}>
           <Entries name="groups" />
         </Scroller>
       )}
       {tab() === 'defaults' && (
-        <Scroller content={{ gap: 6 }}>
+        <Scroller bleed={16} content={{ gap: 6 }}>
           {p.defaults?.map((item) => (
             <OrderRow
               item={{ label: item.label, icon: 'playlist-add' }}
@@ -237,38 +248,38 @@ function SidebarEditor(p: OrderProps) {
 export function OrderEditor(p: OrderProps) {
   if (p.name !== 'cards') return <SidebarEditor {...p} />
   return (
-    <Panel
+    <Dialog
+      open={popup() === 'cards'}
       id="order-editor"
       anchor={p.anchor}
       title="管理推荐"
       close={close}
-      placement="bottom"
-      align="end"
       width={520}
-      height={478}
     >
-      <OrderScroll id="order-scroll" content={{ paddingRight: 8 }}>
+      <OrderScroll id="order-scroll" content={{ paddingRight: 24 }}>
         {(viewport) => (
-          <View class="gap-1.5">
+          <View>
             <Label
+              lineHeight={18}
+              lines={2}
               text="拖动调整推荐顺序，首项显示在页面顶部。至少保留一项推荐。"
               size={12}
               color={c().secondary}
             />
-            <View class="flex-row items-center my-2.5">
+            <View class="flex-row items-center my-4">
               <Label text="已选推荐" weight={600} size={17} fill />
               <Button label="恢复默认" small press={() => setOrder('cards', editors.cards.defaults)} />
             </View>
             <Entries name="cards" viewport={viewport} />
             {layout.cards().length < editors.cards.choices.length && (
-              <View class="gap-3 mt-3">
-                <Label text="更多推荐" weight={600} size={17} />
+              <View class="mt-4 gap-3.5">
+                <Label text="更多推荐" lineHeight={24} weight={600} size={17} />
                 <Entries name="cards" candidates />
               </View>
             )}
           </View>
         )}
       </OrderScroll>
-    </Panel>
+    </Dialog>
   )
 }

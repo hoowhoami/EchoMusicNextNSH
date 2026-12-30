@@ -1,4 +1,5 @@
-import { test, expect, open } from 'nsh/test'
+import { test, expect } from 'nsh/test'
+import { open, snapshot } from './tests/open'
 import { displacement } from './src/ui/reorder'
 
 test('上移、下移时只让经过的行移动一格', () => {
@@ -13,14 +14,14 @@ test('拖动中显示落点，松手落位后仅保存一次', async () => {
   await app.press('manage')
   await app.dragAndHold('row-私人 FM', { y: 99 })
   await app.waitFor('slot-2')
-  expect(app.storage()['noxus.cards']).toBe(undefined)
+  expect(snapshot(app)['cards']).toBe(undefined)
   await app.drop()
-  await app.waitUntil(() => app.storage()['noxus.cards'] === '["daily","3001","fm","style","new"]')
+  await app.waitUntil(() => snapshot(app)['cards'] === '["daily","3001","fm","style","new"]')
   expect(app.count('slot-2')).toBe(0)
   await app.dragAndHold('row-私人 FM', { y: -95 })
   await app.waitFor('slot-0')
   await app.drop()
-  await app.waitUntil(() => app.storage()['noxus.cards'] === '["fm","daily","3001","style","new"]')
+  await app.waitUntil(() => snapshot(app)['cards'] === '["fm","daily","3001","style","new"]')
 })
 
 test('长列表拖至下沿继续滚动，保持按住时不写配置', async () => {
@@ -42,7 +43,7 @@ test('长列表拖至下沿继续滚动，保持按住时不写配置', async ()
   const app = await open('./App.tsx', {
     width: 1150,
     height: 750,
-    storage: { 'noxus.cards': JSON.stringify(ids) },
+    initial: { cards: JSON.stringify(ids) },
   })
   await app.waitFor('manage')
   await app.press('manage')
@@ -52,9 +53,7 @@ test('长列表拖至下沿继续滚动，保持按住时不写配置', async ()
   await app.dragAndHold('row-私人 FM', { y: distance })
   await app.wait(820)
   expect(app.layout('row-私人 FM')!.y).toBeLessThan(row.y - 20)
-  expect(app.storage()['noxus.cards']).toBe(JSON.stringify(ids))
+  expect(snapshot(app)['cards']).toBe(JSON.stringify(ids))
   await app.drop()
-  await app.waitUntil(
-    () => JSON.parse(app.storage()['noxus.cards']).indexOf('fm') > Math.round(distance / 48),
-  )
+  await app.waitUntil(() => JSON.parse(snapshot(app)['cards']).indexOf('fm') > Math.round(distance / 48))
 })

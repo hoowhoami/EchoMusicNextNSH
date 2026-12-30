@@ -66,6 +66,13 @@ pub enum Request {
         query: module::everyday_style_recommend::Query,
         identity: Identity,
     },
+    EverydayHistory {
+        query: module::everyday_history::Query,
+        identity: Identity,
+    },
+    EverydayMore {
+        identity: Identity,
+    },
     EverydayRecommend {
         identity: Identity,
     },
@@ -171,6 +178,22 @@ pub enum Request {
         identity: Identity,
     },
     YouthListenRankTotal {
+        identity: Identity,
+    },
+    YouthClassifyVersion {
+        query: module::youth_classify_version::Query,
+        identity: Identity,
+    },
+    YouthClassifySongs {
+        query: module::youth_classify_songs::Query,
+        identity: Identity,
+    },
+    YouthAudioExtend {
+        query: module::youth_audio_extend::Query,
+        identity: Identity,
+    },
+    YouthAudioCover {
+        query: module::youth_audio_cover::Query,
         identity: Identity,
     },
     YouthPlayhistoryGet {
@@ -416,6 +439,23 @@ pub enum Request {
         query: module::comment_count::Query,
         identity: Identity,
     },
+    CommentMusicMain {
+        query: module::comment_music_main::Query,
+        identity: Identity,
+    },
+    CommentRankTopliked {
+        query: module::comment_rank_topliked::Query,
+        identity: Identity,
+    },
+    CommentRankNewest {
+        query: module::comment_rank_newest::Query,
+        identity: Identity,
+    },
+    #[serde(skip)]
+    CommentImageUpload {
+        image: Vec<u8>,
+        identity: Identity,
+    },
     CommentMusic {
         query: module::comment_music::Query,
         identity: Identity,
@@ -516,6 +556,57 @@ pub enum Request {
         query: module::album_songs::Query,
         identity: Identity,
     },
+    AlbumAudios {
+        query: util::detail_protocol::PageQuery,
+        identity: Identity,
+    },
+    ArtistInfo {
+        id: u64,
+        identity: Identity,
+    },
+    ArtistAuthor {
+        id: u64,
+        identity: Identity,
+    },
+    ArtistMemory {
+        id: u64,
+        identity: Identity,
+    },
+    ArtistMemoryListened {
+        query: util::detail_protocol::PageQuery,
+        identity: Identity,
+    },
+    ArtistSongHotword {
+        id: u64,
+        identity: Identity,
+    },
+    ArtistSongHotwordSongs {
+        query: module::artist_song_hotword_songs::Query,
+        identity: Identity,
+    },
+    KtvBgVideo {
+        query: module::ktv_bg_video::Query,
+        identity: Identity,
+    },
+    PlayPageRelated {
+        song: u64,
+        artist: u64,
+        identity: Identity,
+    },
+    SongExponent {
+        id: u64,
+        identity: Identity,
+    },
+    SongExponentRank {
+        id: u64,
+        identity: Identity,
+    },
+    SongExponentTrend {
+        id: u64,
+        #[serde(default)]
+        days: Option<u16>,
+        identity: Identity,
+    },
     ArtistDetail {
         id: u64,
         identity: Identity,
@@ -609,6 +700,7 @@ async fn execute_request(request: Request, client: &ApiClient) -> Result<Vec<u8>
                 "/top/ip",
                 "/everyday/style/recommend",
                 "/everyday/recommend",
+                "/everyday/more",
                 "/rank/top",
                 "/rank/list",
                 "/rank/audio",
@@ -659,6 +751,10 @@ async fn execute_request(request: Request, client: &ApiClient) -> Result<Vec<u8>
                 "/user/listen/report",
                 "/youth/listen/rank",
                 "/youth/listen/rank/total",
+                "/youth/classify/version",
+                "/youth/classify/songs",
+                "/youth/audio/extend",
+                "/youth/audio/cover",
                 "/youth/playhistory/get",
                 "/youth/playhistory/upload",
                 "/search/suggest",
@@ -715,6 +811,18 @@ async fn execute_request(request: Request, client: &ApiClient) -> Result<Vec<u8>
         }
         Request::YouthListenRankTotal { identity } => {
             module::youth_listen_rank_total::execute(client, &identity).await
+        }
+        Request::YouthClassifyVersion { query, identity } => {
+            module::youth_classify_version::execute(client, &identity, query).await
+        }
+        Request::YouthClassifySongs { query, identity } => {
+            module::youth_classify_songs::execute(client, &identity, query).await
+        }
+        Request::YouthAudioExtend { query, identity } => {
+            module::youth_audio_extend::execute(client, &identity, query).await
+        }
+        Request::YouthAudioCover { query, identity } => {
+            module::youth_audio_cover::execute(client, &identity, query).await
         }
         Request::YouthPlayhistoryGet { query, identity } => {
             module::youth_playhistory_get::execute(client, &identity, query).await
@@ -873,6 +981,18 @@ async fn execute_request(request: Request, client: &ApiClient) -> Result<Vec<u8>
         Request::CommentCount { query, identity } => {
             module::comment_count::execute(client, &identity, query).await
         }
+        Request::CommentMusicMain { query, identity } => {
+            module::comment_music_main::execute(client, &identity, query).await
+        }
+        Request::CommentRankTopliked { query, identity } => {
+            module::comment_rank_topliked::execute(client, &identity, query).await
+        }
+        Request::CommentRankNewest { query, identity } => {
+            module::comment_rank_newest::execute(client, &identity, query).await
+        }
+        Request::CommentImageUpload { image, identity } => {
+            module::comment_image_upload::execute(client, &identity, image).await
+        }
         Request::CommentMusic { query, identity } => {
             module::comment_music::execute(client, &identity, query).await
         }
@@ -961,6 +1081,12 @@ async fn execute_request(request: Request, client: &ApiClient) -> Result<Vec<u8>
         Request::EverydayStyleRecommend { query, identity } => {
             module::everyday_style_recommend::execute(client, query, &identity).await
         }
+        Request::EverydayHistory { query, identity } => {
+            module::everyday_history::execute(client, query, &identity).await
+        }
+        Request::EverydayMore { identity } => {
+            module::everyday_more::execute(client, &identity).await
+        }
         Request::EverydayRecommend { identity } => {
             module::everyday_recommend::execute(client, &identity).await
         }
@@ -1004,6 +1130,44 @@ async fn execute_request(request: Request, client: &ApiClient) -> Result<Vec<u8>
         }
         Request::AlbumSongs { query, identity } => {
             module::album_songs::execute(client, &identity, query).await
+        }
+        Request::AlbumAudios { query, identity } => {
+            module::album_audios::execute(client, &identity, query).await
+        }
+        Request::ArtistInfo { id, identity } => {
+            module::artist_info::execute(client, &identity, id).await
+        }
+        Request::ArtistAuthor { id, identity } => {
+            module::artist_author::execute(client, &identity, id).await
+        }
+        Request::ArtistMemory { id, identity } => {
+            module::artist_memory::execute(client, &identity, id).await
+        }
+        Request::ArtistMemoryListened { query, identity } => {
+            module::artist_memory_listened::execute(client, &identity, query).await
+        }
+        Request::ArtistSongHotword { id, identity } => {
+            module::artist_song_hotword::execute(client, &identity, id).await
+        }
+        Request::ArtistSongHotwordSongs { query, identity } => {
+            module::artist_song_hotword_songs::execute(client, &identity, query).await
+        }
+        Request::KtvBgVideo { query, identity } => {
+            module::ktv_bg_video::execute(client, &identity, query).await
+        }
+        Request::PlayPageRelated {
+            song,
+            artist,
+            identity,
+        } => module::play_page_related::execute(client, &identity, song, artist).await,
+        Request::SongExponent { id, identity } => {
+            module::song_exponent::execute(client, &identity, id).await
+        }
+        Request::SongExponentRank { id, identity } => {
+            module::song_exponent_rank::execute(client, &identity, id).await
+        }
+        Request::SongExponentTrend { id, days, identity } => {
+            module::song_exponent_trend::execute(client, &identity, id, days.unwrap_or(30)).await
         }
         Request::ArtistDetail { id, identity } => {
             module::artist_detail::execute(client, &identity, id).await

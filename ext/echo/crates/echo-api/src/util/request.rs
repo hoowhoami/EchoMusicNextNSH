@@ -121,10 +121,13 @@ pub enum Origin {
     DeviceLogout,
     RelationUser,
     Climax,
+    AudioExtend,
     ArtistImages,
     Lyrics,
     EffectsCatalog,
     Gateway,
+    WebGateway,
+    MiniYueku,
     Tracker,
     Verification,
     UserService,
@@ -193,6 +196,22 @@ pub(crate) fn transport_error(
 }
 impl ApiClient {
     fn http_builder() -> reqwest::ClientBuilder {
+        Self::route_builder().no_proxy()
+    }
+
+    /// Reconfigure the transport while keeping redirect and session policies.
+    pub fn apply_route(
+        &self,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> bool {
+        let Ok(client) = configure(Self::route_builder()).build() else {
+            return false;
+        };
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = client;
+        true
+    }
+
+    fn route_builder() -> reqwest::ClientBuilder {
         Client::builder()
             // Reuse connections for short request bursts without retaining a
             // large idle pool. This is a local resource policy, not a claim
@@ -201,8 +220,6 @@ impl ApiClient {
             .pool_max_idle_per_host(4)
             // Retain the client's safe protocol recovery defaults; do not add
             // a general transport/status retry that could replay a write.
-            // The Qt host is the sole route owner, including direct mode.
-            .no_proxy()
             // Never forward signed credentials to another host on redirect.
             .redirect(reqwest::redirect::Policy::none())
     }
@@ -297,6 +314,15 @@ impl ApiClient {
 
     pub(crate) fn http(&self) -> Client {
         self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Return to a direct route for new requests, retaining session state.
+    pub fn clear_transport_port(&self) -> bool {
+        let Ok(client) = Self::http_builder().build() else {
+            return false;
+        };
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = client;
+        true
     }
 
     /// A host-owned loopback transport supplies all route decisions. Reject
@@ -491,7 +517,14 @@ impl ApiClient {
             request = request.header("Content-Length", "0").body(Vec::new());
         } else if !body.is_empty() {
             request = request
-                .header("Content-Type", "application/octet-stream")
+                .header(
+                    "Content-Type",
+                    if params.get("bucket").is_some_and(|b| b == "cmtimg") {
+                        "image/*"
+                    } else {
+                        "application/octet-stream"
+                    },
+                )
                 .body(body);
         }
         Ok(self
@@ -556,7 +589,7 @@ impl ApiClient {
         if !cloud {
             let signed = if matches!(
                 origin,
-                Origin::QrLogin | Origin::DeviceLogout | Origin::SumComment
+                Origin::QrLogin | Origin::DeviceLogout | Origin::SumComment | Origin::WebGateway
             ) {
                 signature::web(&defaults, &body)
             } else {
@@ -601,14 +634,18 @@ impl ApiClient {
                             Origin::Lyrics => "https://lyrics.kugou.com",
                             Origin::RelationUser => "https://relationuser.kugou.com",
                             Origin::Climax => "https://expendablekmrcdn.kugou.com",
+                            Origin::AudioExtend => "https://openapicdn.kugou.com",
                             Origin::ArtistImages => "https://expendablekmr.kugou.com",
                             // The reference public catalog uses HTTP; this CDN has no matching
                             // TLS certificate. clear_defaults excludes token/userid entirely.
                             Origin::EffectsCatalog => "http://mobilecdngz.kugou.com",
                             Origin::McloudService => "https://mcloudservice.kugou.com",
                             Origin::VideoCollect => "https://collectservice.kugou.com",
-                            Origin::Gateway | Origin::DeviceLogout | Origin::SumComment =>
-                                self.base_url.as_str(),
+                            Origin::MiniYueku => "https://miniyueku.kugou.com",
+                            Origin::Gateway
+                            | Origin::WebGateway
+                            | Origin::DeviceLogout
+                            | Origin::SumComment => self.base_url.as_str(),
                             Origin::Tracker => "https://trackercdngz.kugou.com",
                             Origin::Verification => "https://verifyservice.kugou.com",
                             Origin::UserService | Origin::Registration =>

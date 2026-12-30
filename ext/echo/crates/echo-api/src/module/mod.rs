@@ -1,11 +1,18 @@
 pub mod ai_free_scene;
 pub mod ai_free_scene_recommend;
+pub mod album_audios;
 pub mod album_detail;
 pub mod album_dycover;
 pub mod album_songs;
 pub mod artist_albums;
 pub mod artist_audios_new;
+pub mod artist_author;
 pub mod artist_detail;
+pub mod artist_info;
+pub mod artist_memory;
+pub mod artist_memory_listened;
+pub mod artist_song_hotword;
+pub mod artist_song_hotword_songs;
 pub mod get_verify_info;
 pub mod images_audio;
 pub mod import_playlist;
@@ -84,6 +91,8 @@ pub mod effects_match;
 pub mod get_model;
 
 pub mod artist_lists;
+pub mod everyday_history;
+pub mod everyday_more;
 pub mod everyday_recommend;
 pub mod everyday_style_recommend;
 pub mod krm_audio;
@@ -104,13 +113,22 @@ pub mod blacklist_list;
 
 pub mod comment_album;
 pub mod comment_floor;
+pub mod comment_image_upload;
 pub mod comment_music;
 pub mod comment_music_classify;
 pub mod comment_music_hotword;
+pub mod comment_music_main;
 pub mod comment_playlist;
+pub mod comment_rank_newest;
+pub mod comment_rank_topliked;
 
 pub mod comment_count;
 pub mod favorite_count;
+pub mod ktv_bg_video;
+pub mod play_page_related;
+pub mod song_exponent;
+pub mod song_exponent_rank;
+pub mod song_exponent_trend;
 pub mod song_ranking;
 pub mod song_ranking_filter;
 
@@ -173,6 +191,10 @@ pub mod discovery_card_recommend;
 pub mod discovery_card_single;
 pub mod discovery_card_tag;
 
+pub mod youth_audio_cover;
+pub mod youth_audio_extend;
+pub mod youth_classify_songs;
+pub mod youth_classify_version;
 pub mod youth_listen_rank;
 pub mod youth_listen_rank_total;
 pub mod youth_playhistory_get;

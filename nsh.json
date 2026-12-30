@@ -3,16 +3,55 @@
   "id": "com.hoowhoami.noxus",
   "version": "0.1.0",
   "build": 1,
-  "nsh": ">=0.10.0",
+  "nsh": ">=0.11.1",
+  "capabilities": {
+    "windows": { "overlay": true },
+    "fs": {
+      "read": [
+        "${cacheDir}/embedded",
+        "${homeDir}/Library/Caches/com.hoowhoami.noxus/embedded",
+        "${homeDir}/.cache/com.hoowhoami.noxus/embedded",
+        "${homeDir}/AppData/Local/com.hoowhoami.noxus/embedded"
+      ]
+    },
+    "network": { "hosts": ["*"] },
+    "webview": { "hosts": ["*"] },
+    "statusBar": true,
+    "clipboard": true,
+    "picker": true,
+    "share": true,
+    "speech": true,
+    "notifications": true,
+    "audio": true,
+    "mediaSession": true,
+    "mediaLibrary": true,
+    "application": true,
+    "homeDir": true,
+    "openUrl": true
+  },
   "dependencies": {
     "noxus-native": {
       "path": "ext/noxus-native"
     },
     "shadcn-nsh": {
       "github": "aningdev/shadcn-nsh",
-      "version": "^0.21.0"
+      "version": "^0.33.2"
     },
-    "nsh-icon": "^0.2.5",
-    "nsh-icon-tabler": "^0.2.5"
-  }
+    "nsh-icon": "^0.2.6",
+    "nsh-icon-tabler": "^0.2.6"
+  },
+  "fileTypes": [
+    {
+      "name": "Noxus Plugin",
+      "extensions": [
+        "echomod"
+      ],
+      "mimeTypes": [
+        "application/x-noxus-plugin"
+      ]
+    }
+  ],
+  "schemes": [
+    "noxus"
+  ]
 }

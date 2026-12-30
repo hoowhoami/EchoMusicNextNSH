@@ -1766,3 +1766,421 @@ fn probe_http_flac_seek_behaviour() {
     let r = local_decoder.prepare_seamless_seek(110.0);
     eprintln!("LOCAL seek 110: {:?}", r.as_ref().map(|_| ()));
 }
+
+#[test]
+fn multi_source_transport_restarts_every_lane_and_retires_transitions() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    let a = TestWav::new(3., 440., 120., 0., 0.);
+    let b = TestWav::new(1., 220., 120., 0., 0.);
+    let c = TestWav::new(5., 330., 120., 0., 0.);
+    assert!(load_lanes(vec![a.url()], 1).is_err());
+    load_file(a.url(), Some(1.)).execute().unwrap();
+    stop_output_for_test();
+    let epoch = begin_next_source_preparation().unwrap();
+    assert!(epoch > 0.);
+    load_lanes(vec![a.url(), b.url(), c.url()], 2)
+        .unwrap()
+        .execute()
+        .unwrap();
+    stop_output_for_test();
+    let main = current_shared().unwrap();
+    assert_eq!(get_state().unwrap().duration, 3.);
+    assert_eq!(begin_next_source_preparation().unwrap(), 0.);
+    assert!(
+        !prepare_next_source(c.url(), None, Some(3.), epoch, None)
+            .execute()
+            .unwrap()
+    );
+    assert!(set_airplay_tap(1, true).is_err());
+    assert!(lane_state(1).unwrap().paused);
+    set_lane_volume(1, 125.).unwrap();
+    let prior = main.auxiliaries()[0].shared.current_decode_generation();
+    set_speed(1.25).execute().unwrap();
+    for lane in main.auxiliaries().iter() {
+        assert!(lane.shared.current_decode_generation() > prior);
+        assert_eq!(lane.shared.dsp_settings().speed, 1.25);
+    }
+    seek(1.5).execute().unwrap();
+    assert!(lane_state(0).unwrap().paused);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !lane_state(1).unwrap().ended && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(lane_state(1).unwrap().ended);
+    assert!(!lane_state(2).unwrap().ended);
+    replace_lane(1, c.url(), 2).execute().unwrap();
+    assert_eq!(lane_state(1).unwrap().duration, 5.);
+    assert_eq!(lane_volume(1), Some(125.));
+    assert!(Arc::ptr_eq(&main, &current_shared().unwrap()));
+    set_loop_file(true).unwrap();
+    let generation = main.current_decode_generation();
+    assert!(restart_loop_if_enabled(main.clone()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while main.paused.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!main.paused.load(Ordering::Acquire));
+    assert!(main.current_decode_generation() > generation);
+    assert!(main.position_secs() < 0.01);
+    for slot in 0..3 {
+        assert!(!lane_state(slot).unwrap().ended);
+    }
+    set_loop_file(false).unwrap();
+    load_file(c.url(), Some(4.)).execute().unwrap();
+    stop_output_for_test();
+    assert!(lane_state(0).is_none());
+    assert!(begin_next_source_preparation().unwrap() > 0.);
+    destroy().unwrap();
+}
+
+#[test]
+#[ignore = "set ECHO_LANE_TEST_DSP to the ABI2 DspTestProvider library"]
+fn multi_source_provider_instances_are_transactional_and_process_independently() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let path = std::env::var("ECHO_LANE_TEST_DSP").unwrap();
+    let library = unsafe { libloading::Library::new(&path) }.unwrap();
+    let metric =
+        unsafe { library.get::<extern "C" fn(i32) -> i32>(b"echo_test_instance_count\0") }.unwrap();
+    let effect = |gain: f64, limit: bool| {
+        let preset = serde_json::json!({"presetId":"gain","limitToTwo":limit,"controls":{"gain":{"value":gain}}});
+        set_audio_effect(
+            serde_json::json!({"providerPath":path,"providerPresetJson":preset.to_string()}),
+        )
+        .execute()
+    };
+    let wav = TestWav::new(10., 440., 120., 0., 0.);
+    initialize(None).unwrap();
+    effect(1., true).unwrap();
+    let error = load_lanes(vec![wav.url(); 3], 1)
+        .unwrap()
+        .execute()
+        .unwrap_err();
+    assert!(error.reason.contains("lane 2 DSP"), "{error}");
+    assert!(current_shared().is_none());
+    assert_eq!(metric(0), 0);
+    effect(1., false).unwrap();
+    let initial = metric(1);
+    load_lanes(vec![wav.url(); 3], 2)
+        .unwrap()
+        .execute()
+        .unwrap();
+    stop_output_for_test();
+    let main = current_shared().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while metric(1) < initial + 3 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(metric(0), 3);
+    assert_eq!(metric(1), initial + 3);
+    assert!(effect(2., true).is_err());
+    let configured = metric(2);
+    effect(1.5, false).unwrap();
+    set_audio_graph_parameter(audio_graph::AudioGraphParameterPatch {
+        kind: "normalization".into(),
+        name: "gain".into(),
+        value: -6.,
+    })
+    .execute()
+    .unwrap();
+    for slot in 0..3 {
+        let group = main.auxiliaries();
+        let lane = if slot == 0 {
+            &main
+        } else {
+            &group[slot - 1].shared
+        };
+        assert!((lane.normalization_gain() - 0.5011872).abs() < 1e-5);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut out = [0.; 4096];
+    while metric(2) < configured + 3 && Instant::now() < deadline {
+        main.mix_lanes(&mut out, main.lanes.get().unwrap());
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(metric(2) >= configured + 3);
+    assert_eq!(metric(0), 3);
+    drop(main);
+    destroy().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while metric(0) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(metric(0), 0);
+}
+
+#[test]
+fn attached_triplet_prepares_another_triplet_and_releases_without_reloading() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    set_mode(TransitionMode::None, 0.);
+    let a = TestWav::new(5., 440., 120., 0., 0.);
+    let b = TestWav::new(5., 220., 120., 0., 0.);
+    let c = TestWav::new(5., 330., 120., 0., 0.);
+    let d = TestWav::new(5., 660., 120., 0., 0.);
+    load_file(a.url(), Some(51.)).execute().unwrap();
+    stop_output_for_test();
+    let main = current_shared().unwrap();
+    let generation = main.current_decode_generation();
+    let pair = || vec![b.url().into(), c.url().into()];
+    assert!(attach_lanes(pair(), 51, 0.4).execute().unwrap());
+    let epoch = begin_next_source_preparation().unwrap();
+    assert!(epoch > 0.);
+    assert!(
+        !prepare_next_source(d.url(), None, Some(52.), epoch, None)
+            .execute()
+            .unwrap()
+    );
+    let epoch = begin_next_source_preparation().unwrap();
+    assert!(
+        prepare_next_with_stems(d.url(), None, Some(52.), epoch, None, pair())
+            .execute()
+            .unwrap()
+    );
+    assert_eq!(main.auxiliaries().len(), 2);
+    assert_eq!(main.current_track_seq(), 51);
+    clear_prepared_next_source().unwrap();
+    assert!(!detach_lanes(52).unwrap());
+    assert!(detach_lanes(51).unwrap());
+    assert!(main.lanes.get().is_none());
+    assert!(attach_lanes(pair(), 51, -0.4).execute().unwrap());
+    assert_eq!(main.auxiliaries().len(), 2);
+    assert_eq!(main.current_decode_generation(), generation);
+    assert!(Arc::ptr_eq(&main, &current_shared().unwrap()));
+    destroy().unwrap();
+}
+
+#[test]
+fn fade_promotes_the_incoming_stems_with_the_audible_track() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    set_mode(TransitionMode::Fade, 3.);
+    let songs =
+        [440., 550., 660., 770., 880., 990.].map(|tone| TestWav::new(40., tone, 120., 0., 0.));
+    let pair = |index: usize| vec![songs[index + 1].url().into(), songs[index + 2].url().into()];
+    load_file(songs[0].url(), Some(1.)).execute().unwrap();
+    stop_output_for_test();
+    let main = current_shared().unwrap();
+    let generation = main.current_decode_generation();
+    assert!(attach_lanes(pair(0), 1, -1.).execute().unwrap());
+    let request = begin_next_source_preparation().unwrap();
+    assert!(
+        prepare_next_with_stems(songs[3].url(), None, Some(2.), request, Some(-3.), pair(3))
+            .execute()
+            .unwrap()
+    );
+    main.paused.store(false, Ordering::Release);
+    let mut pcm = [0.; 2048];
+    let mut scratch = Vec::new();
+    let mut overlap = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(incoming) = main.transition_auxiliaries() {
+            assert_eq!(incoming.len(), 2);
+            overlap = true;
+        }
+        // The signal worker first retires the envelope, then swaps the groups
+        // under the output guard. Observe completion of both steps.
+        if main.current_track_seq() == 2
+            && !main.lane_transition_active()
+            && main.transition_auxiliaries().is_none()
+        {
+            break;
+        }
+        if main.buffered_output_samples() >= pcm.len() {
+            output::cpal_shared::fill_output_reusing(&mut pcm, 2, &main, &mut scratch);
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let urls = main.lanes.get().unwrap().sources();
+    let seq = main.current_track_seq();
+    let active = main.lane_transition_active();
+    let final_generation = main.current_decode_generation();
+    destroy().unwrap();
+    assert!(overlap);
+    assert_eq!(seq, 2);
+    assert!(!active);
+    assert_eq!(final_generation, generation);
+    assert!(
+        urls == pair(3),
+        "outgoing group retained: {}, count: {}",
+        urls == pair(0),
+        urls.len()
+    );
+}
+
+#[test]
+fn http_flac_cached_seek_keeps_input_intact_and_decodes_through_eof() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let server = RangeServer::start_chunked(root, 4093);
+    let url = server.url("gapless-silence.flac");
+    let config = PlayerConfig::default();
+    let mut decoder = DecoderData::open(
+        url.clone(),
+        None,
+        Arc::new(AtomicBool::new(false)),
+        config.packet_cache_options_for_url(&url),
+        &config.stream_options(),
+    )
+    .unwrap();
+    decoder.predecode_chunks(6.0).unwrap();
+    let input_interrupt = decoder.interrupt_handle();
+
+    // 模拟定位命令发布前唤醒消费者；不能取消正在填充缓存的 HTTP 输入。
+    decoder.decoder_interrupt().request_seek();
+    // 解码器可以先交付已缓存的帧，下一次取包时才观察到定位唤醒。
+    let mut interrupted = false;
+    for _ in 0..64 {
+        if decoder.decode_next_chunk().is_err() {
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(interrupted, "定位唤醒必须到达解码消费者");
+    assert!(!input_interrupt.load(Ordering::Acquire));
+    decoder.prepare_seamless_seek(2.0).unwrap();
+    decoder.predecode_chunks(2.0).unwrap();
+    decoder.decoder_interrupt().request_seek();
+    decoder.prepare_seamless_seek(1.0).unwrap();
+    decoder.set_discard_before_secs(Some(1.0));
+    assert!(!input_interrupt.load(Ordering::Acquire));
+
+    let mut frames = 0usize;
+    while let Some(chunk) = decoder
+        .decode_next_chunk()
+        .expect("缓存定位后持续解码至结尾")
+    {
+        let expected_pts = 1.0 + frames as f64 / f64::from(SR);
+        assert!(
+            (chunk.pts_secs.unwrap() - expected_pts).abs() < 1.0 / f64::from(SR) + 1.0e-6,
+            "缓存定位后的时间戳必须连续"
+        );
+        frames += chunk.frames;
+    }
+    assert!(
+        frames.abs_diff(15 * SR as usize) <= 1,
+        "decoded {frames} frames"
+    );
+}
+
+#[test]
+fn http_flac_backup_resumes_through_eof_after_startup_timeout() {
+    // 首选地址只接收连接而不返回响应，预算耗尽后打开独立备用输入。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_url = format!("http://{}/silent.flac", listener.local_addr().unwrap());
+    let (stop, wait) = std::sync::mpsc::channel();
+    let silent_server = std::thread::spawn(move || {
+        let (_socket, _) = listener.accept().unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+    let config = PlayerConfig::default();
+    let started = Instant::now();
+    let failed = DecoderData::open(
+        bad_url.clone(),
+        None,
+        Arc::new(AtomicBool::new(false)),
+        config.packet_cache_options_for_url(&bad_url),
+        &crate::stream::StreamOptions {
+            network_timeout: Duration::from_millis(100),
+            ..crate::stream::StreamOptions::default()
+        },
+    );
+    let _ = stop.send(());
+    silent_server.join().unwrap();
+    assert!(failed.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let server = RangeServer::start_chunked(root, 4093);
+    let url = server.url("gapless-silence.flac");
+    let mut decoder = DecoderData::open(
+        url.clone(),
+        None,
+        Arc::new(AtomicBool::new(false)),
+        config.packet_cache_options_for_url(&url),
+        &config.stream_options(),
+    )
+    .unwrap();
+    // 与备用源的 startPosition 路径一致：先定位，再产出可播放的 PCM。
+    decoder.prepare_seamless_seek(1.0).unwrap();
+    decoder.set_discard_before_secs(Some(1.0));
+    let mut frames = 0usize;
+    while let Some(chunk) = decoder.decode_next_chunk().expect("备用源断点续播至结尾") {
+        frames += chunk.frames;
+    }
+    assert!(
+        frames.abs_diff(15 * SR as usize) <= 1,
+        "decoded {frames} frames"
+    );
+    assert!(!decoder.startup_budget_active_for_test());
+}
+
+#[test]
+fn plain_gapless_activation_rebinds_seek_and_stop_to_the_incoming_reader() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    initialize(None).unwrap();
+    let wav = TestWav::new(3.0, 440.0, 120.0, 0.0, 0.0);
+    let old_decoder = open(&wav.url());
+    let old_io = old_decoder.interrupt_handle();
+    let next_decoder = open(&wav.url());
+    let next_io = next_decoder.interrupt_handle();
+    let retired = open(&wav.url());
+    let retired_io = retired.interrupt_handle();
+    let shared = Arc::new(SharedAudio::new(
+        MixFormat::stereo_f32(SR),
+        0.2,
+        8.0,
+        &DspSettings::default(),
+    ));
+    shared.set_track_seq(1);
+    shared.bind_interrupt(old_decoder.decoder_interrupt());
+    shared.bind_secondary_interrupt(Some(retired.decoder_interrupt()));
+    let for_core = shared.clone();
+    let url = wav.url();
+    call_core_command("test-plain-gapless-binding", move |runtime| {
+        runtime.session = Some(PlaybackSession {
+            gapless_format: for_core.mix_format,
+            shared: for_core,
+            output_thread: None,
+            filter_thread: None,
+            decode_thread: None,
+            decode_commands: None,
+            position_thread: None,
+        });
+        runtime.prepared_next = Some(PreparedNextSource {
+            duration: next_decoder.duration_secs(),
+            preferred_output_sample_format: next_decoder.source_sample_format(),
+            decoder: next_decoder,
+            predecoded: Vec::new(),
+            url,
+            audio_stream_ordinal: None,
+            seq: 2,
+            normalization_gain_db: 0.0,
+            transition: None,
+            current_normalization_gain_db: 0.0,
+            request_id: 1,
+            lane_aux: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let GaplessDecodeResult::Activated(Some(mut activation)) =
+        activate_gapless_next_decoder(shared.clone(), shared.current_decode_generation())
+    else {
+        panic!("无过渡计划也必须接管下一首");
+    };
+    shared.request_decode_interrupt();
+    assert!(!old_io.load(Ordering::Acquire));
+    assert!(!next_io.load(Ordering::Acquire));
+    assert!(activation.decoder.decode_next_chunk().is_err());
+    activation.decoder.prepare_seamless_seek(0.0).unwrap();
+    assert!(activation.decoder.decode_next_chunk().unwrap().is_some());
+    shared.request_stop();
+    assert!(next_io.load(Ordering::Acquire));
+    assert!(!old_io.load(Ordering::Acquire));
+    assert!(!retired_io.load(Ordering::Acquire));
+    destroy().unwrap();
+}
+
+mod shared_mkv_tests;

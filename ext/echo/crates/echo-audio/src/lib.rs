@@ -2,6 +2,7 @@ pub mod log;
 pub mod work;
 use crate::work::{Command, Work};
 pub use work::{EngineError, Result};
+pub use ffmpeg_audio::core::http::set_http_policy;
 pub mod audio_graph;
 pub mod config;
 mod control;
@@ -12,6 +13,12 @@ mod dsp;
 pub mod embedded_metadata;
 pub mod events;
 mod input_timing;
+mod multitrack;
+pub use multitrack::{
+    AttachLanesTask, LaneSource, ReplaceLaneTask, attach_lanes, cancel_lane_attachment,
+    detach_lanes, load_lane_sources, load_lanes, replace_lane,
+};
+pub use shared::lanes::{LaneState, lane_state, lane_volume, set_lane_volume, set_stem_balance};
 pub mod media_probe;
 // Windows owns exclusive mode directly in the WASAPI backend.
 #[cfg(not(target_os = "windows"))]
@@ -41,7 +48,8 @@ pub use control::{
     pause_faded, pause_with_fade, play_with_fade, set_audio_effect, set_audio_graph_parameter,
     set_audio_graph_plan, set_audio_output, set_equalizer, set_http_proxies, set_http_proxy,
     set_http_user_agent, set_network_timeout, set_normalization_gain,
-    set_pause_on_device_disconnect, set_speed, set_stall_timeout, set_transition_settings,
+    set_pause_on_device_disconnect, set_reader_options, set_speed, set_stall_timeout,
+    set_transition_settings,
 };
 use control::{
     PreparationCancellation, PreparedTransitionInputs, SeekPlan, armed_transition_from_prepared,
@@ -96,6 +104,30 @@ static CURRENT_SHARED: Mutex<Option<Arc<SharedAudio>>> = Mutex::new(None);
 /// User volume survives audio-session replacement. New sessions must not
 /// fall back to SharedAudio's default volume while a track is being replaced.
 static USER_VOLUME_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// Global to the single local output, independent of tracks, decks and volume fades.
+/// Convert dB on the control thread so render only needs one load per buffer.
+struct OutputGain(AtomicU32);
+
+impl OutputGain {
+    const fn unity() -> Self {
+        Self(AtomicU32::new(1.0f32.to_bits()))
+    }
+
+    fn set_db(&self, db: f64) -> bool {
+        if !(0.0..=6.0).contains(&db) {
+            return false;
+        }
+        let gain = 10.0f32.powf(db as f32 / 20.0);
+        self.0.store(gain.to_bits(), Ordering::Release);
+        true
+    }
+
+    fn apply(&self, volume: f32) -> f32 {
+        volume * f32::from_bits(self.0.load(Ordering::Acquire))
+    }
+}
+
+static OUTPUT_GAIN: OutputGain = OutputGain::unity();
 static NEXT_SEEK_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static LATEST_SEEK_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_SOURCE_OPEN_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -172,6 +204,8 @@ struct PlayerRuntime {
     armed_transition_request: Option<u64>,
     gapless_prepare_interrupt: Option<(u64, Arc<PreparationCancellation>)>,
     source_open_interrupt: Option<(u64, Arc<AtomicBool>)>,
+    lane_attachment: Option<Arc<multitrack::LaneAttachmentRequest>>,
+    lane_open_interrupts: Vec<Arc<AtomicBool>>,
     seek_restart_interrupt: Option<Arc<AtomicBool>>,
     seek_request_seq: u64,
     seek_restore_paused: Option<bool>,
@@ -226,6 +260,7 @@ struct PreparedSource {
 }
 
 struct PreparedNextSource {
+    lane_aux: Option<Vec<shared::lanes::Auxiliary>>,
     decoder: decoder::DecoderData,
     predecoded: Vec<shared::DecodedAudioChunk>,
     url: String,
@@ -333,6 +368,8 @@ impl PlayerRuntime {
             armed_transition_request: None,
             gapless_prepare_interrupt: None,
             source_open_interrupt: None,
+            lane_attachment: None,
+            lane_open_interrupts: Vec::new(),
             seek_restart_interrupt: None,
             seek_request_seq: 0,
             seek_restore_paused: None,
@@ -386,7 +423,16 @@ impl PlayerRuntime {
         self.source_open_interrupt = Some((request_seq, interrupt));
     }
 
+    fn cancel_pending_lane_attachment(&mut self) {
+        if let Some(request) = self.lane_attachment.take() {
+            request.cancel();
+        }
+    }
     fn cancel_pending_source_open(&mut self) {
+        self.cancel_pending_lane_attachment();
+        for interrupt in self.lane_open_interrupts.drain(..) {
+            interrupt.store(true, Ordering::Release);
+        }
         if let Some((_, interrupt)) = self.source_open_interrupt.take() {
             interrupt.store(true, Ordering::Release);
         }
@@ -410,6 +456,7 @@ impl PlayerRuntime {
             return false;
         }
         self.source_open_interrupt = None;
+        self.lane_open_interrupts.clear();
         true
     }
 
@@ -514,6 +561,7 @@ fn is_latest_seek_request_seq(seq: u64) -> bool {
 pub(crate) fn load_file_task_for_test(url: String, seq: u64) -> LoadFileTask {
     invalidate_seek_requests();
     LoadFileTask {
+        auxiliaries: Vec::new(),
         url,
         seq,
         audio_stream_ordinal: None,
@@ -536,9 +584,10 @@ pub(crate) fn prepare_next_source_task_for_test(
             .session
             .as_ref()
             .filter(|session| {
-                session
-                    .shared
-                    .gapless_prepare_request_is_current(request_id)
+                session.shared.lanes.get().is_none()
+                    && session
+                        .shared
+                        .gapless_prepare_request_is_current(request_id)
             })
             .map(|session| (session.shared.clone(), request_id));
         if pending.is_some() {
@@ -552,6 +601,7 @@ pub(crate) fn prepare_next_source_task_for_test(
         url,
         seq,
         audio_stream_ordinal: None,
+        stems: Vec::new(),
         pending_prepare,
         interrupt,
         normalization_gain_db,
@@ -753,14 +803,14 @@ pub(crate) fn on_core_loop_tick(runtime: &mut PlayerRuntime) {
 }
 
 pub(crate) fn emit_shared_event(shared: &SharedAudio, event: PlayerEvent) {
-    if !shared.can_publish_events() {
+    if shared.is_secondary() || !shared.can_publish_events() {
         return;
     }
     emit_event(contextualize_shared_event(shared, event));
 }
 
 fn emit_shared_events(shared: &SharedAudio, events: Vec<PlayerEvent>) {
-    if !shared.can_publish_events() {
+    if shared.is_secondary() || !shared.can_publish_events() {
         return;
     }
     emit_events(
@@ -818,6 +868,7 @@ enum SourceOutputStart {
 }
 
 fn prepare_source(
+    auxiliaries: Vec<LaneSource>,
     url: String,
     audio_stream_ordinal: Option<usize>,
     seq: u64,
@@ -831,6 +882,7 @@ fn prepare_source(
     decoder: Option<decoder::DecoderData>,
 ) -> Result<PreparedSource, String> {
     prepare_source_with_output(
+        auxiliaries,
         url,
         audio_stream_ordinal,
         seq,
@@ -847,6 +899,7 @@ fn prepare_source(
 }
 
 fn prepare_source_with_output(
+    auxiliaries: Vec<LaneSource>,
     url: String,
     audio_stream_ordinal: Option<usize>,
     seq: u64,
@@ -959,9 +1012,20 @@ fn prepare_source_with_output(
     shared.set_volume(user_volume());
     shared.set_position_secs(start_position);
     shared.paused.store(!autostart, Ordering::Release);
+    if !auxiliaries.is_empty() && (decoder.is_live() || output::airplay_tap::is_enabled()) {
+        return Err("multi-source playback requires local output and non-live inputs".into());
+    }
+    multitrack::prepare(
+        &shared,
+        auxiliaries,
+        &config,
+        start_position,
+        duration,
+        interrupt.clone(),
+    )?;
     let interrupt = decoder.interrupt_handle();
     shared.bind_pending_output_interrupt(interrupt.clone());
-    shared.bind_interrupt(interrupt);
+    shared.bind_interrupt(decoder.decoder_interrupt());
 
     let (control_signal_tx, control_signal_rx) = sync_channel::<()>(CONTROL_SIGNAL_WAKE_CAPACITY);
     let (telemetry_signal_tx, telemetry_signal_rx) = sync_channel::<PlaybackSignal>(32);
@@ -1078,6 +1142,7 @@ fn prepare_source_with_output(
                                 ),
                             );
                         }
+                        PlaybackSignal::LaneTransitionPromote => shared::lanes::promote_lane_transition(&signal_shared),
                         PlaybackSignal::TrackSwitch(info) => {
                             apply_track_switch(info, signal_shared.clone());
                         }
@@ -1322,6 +1387,7 @@ fn apply_track_switch(info: TrackSwitchInfo, shared: Arc<SharedAudio>) {
 }
 
 fn replace_source_async(
+    auxiliaries: Vec<LaneSource>,
     url: String,
     audio_stream_ordinal: Option<usize>,
     seq: u64,
@@ -1337,6 +1403,7 @@ fn replace_source_async(
 ) -> crate::Result<()> {
     let failed_url = url.clone();
     let prepared = prepare_source(
+        auxiliaries,
         url,
         audio_stream_ordinal,
         seq,
@@ -1474,6 +1541,10 @@ pub(crate) fn activate_gapless_next_decoder(
             ),
         ),
     );
+    // A plain gapless handoff also retires the outgoing decoder. Route the
+    // next seek/stop to its successor before publishing the track boundary.
+    shared.bind_interrupt(next.decoder.decoder_interrupt());
+    shared.bind_secondary_interrupt(None);
     shared.set_source_sample_format(next.decoder.source_sample_format());
     shared.set_preferred_output_sample_format(next.preferred_output_sample_format);
     // Apply the target track's loudness before any predecoded samples cross the
@@ -1485,6 +1556,9 @@ pub(crate) fn activate_gapless_next_decoder(
     info.capabilities = next.decoder.capabilities();
     // A plain prepared handoff preserves the recording and applies no song
     // effect. Planned silence trimming/mixing is reported by the armed path.
+    if let Some(aux) = next.lane_aux {
+        shared::lanes::install_lane_transition(&shared, aux, true);
+    }
     shared.mark_gapless_boundary(info);
     let mut decoded_position_secs = 0.0;
     let mut produced_frames = 0u64;
@@ -1564,7 +1638,8 @@ fn restart_loop_if_enabled(shared: Arc<SharedAudio>) -> bool {
     let _ = thread::Builder::new()
         .name("player-loop-restart".to_string())
         .spawn(move || {
-            let result = open_decoder_at_position(&plan, 0.0)
+            let result = multitrack::seek_auxiliaries(&plan, 0.)
+                .and_then(|_| open_decoder_at_position(&plan, 0.0))
                 .and_then(|decoder| attach_restarted_decoder(&plan, decoder, 0.0, false));
             if let Err(err) = result {
                 let _ = mark_seek_plan_failed(&plan);
@@ -1583,6 +1658,8 @@ fn restart_loop_if_enabled(shared: Arc<SharedAudio>) -> bool {
 pub fn initialize(config: Option<PlayerConfigOptions>) -> crate::Result<()> {
     shutdown_runtime(false)?;
     platform_qos::opt_out_process_power_throttling();
+    shared::lanes::reset_volumes();
+    OUTPUT_GAIN.set_db(0.0);
     reset_event_ids();
     start_event_dispatcher()?;
     let mut runtime = PlayerRuntime::new(PlayerConfig::from_options(config));
@@ -1646,6 +1723,7 @@ pub fn register_event_handler(callback: EventCallback) -> crate::Result<()> {
 }
 
 pub struct LoadFileTask {
+    auxiliaries: Vec<LaneSource>,
     url: String,
     seq: u64,
     audio_stream_ordinal: Option<usize>,
@@ -1749,6 +1827,15 @@ impl Command for SwitchSourceTask {
         let begin = call_core_command("begin-source-switch", move |runtime| {
             if !is_latest_source_open_request_seq(open_request_seq) {
                 return Ok(None);
+            }
+            if runtime
+                .session
+                .as_ref()
+                .is_some_and(|s| s.shared.lanes.get().is_some())
+            {
+                return Err(EngineError::from_reason(
+                    "use replace_lane during multi-source playback",
+                ));
             }
             if seq > 0 && seq != runtime.current_seq {
                 return Err(crate::EngineError::from_reason(
@@ -1996,6 +2083,7 @@ impl Command for LoadFileTask {
         let open_request_seq = self.open_request_seq;
         let interrupt = self.interrupt.clone();
         let interrupt_for_begin = interrupt.clone();
+        let multi = !self.auxiliaries.is_empty();
         let plan = call_core_command("begin-load", move |runtime| {
             if !is_latest_source_open_request_seq(open_request_seq) {
                 return Ok(None);
@@ -2007,9 +2095,14 @@ impl Command for LoadFileTask {
             retire_prepared_next_background(runtime.prepared_next.take(), "load-begin");
             runtime.latest_load_seq = seq;
             set_runtime_core_state(runtime, PlaybackCoreState::Loading, "load");
-            let plan = if runtime.session.is_some()
-                && runtime.config.gapless_audio == GaplessAudioPolicy::No
-            {
+            if multi {
+                disarm_transition(runtime, "multi-source");
+            }
+            let plan = if runtime.session.as_ref().is_some_and(|s| {
+                multi
+                    || s.shared.lanes.get().is_some()
+                    || runtime.config.gapless_audio == GaplessAudioPolicy::No
+            }) {
                 let config = control::output_lifecycle::output_open_config(
                     &runtime.config,
                     runtime.config.exclusive_output,
@@ -2060,6 +2153,7 @@ impl Command for LoadFileTask {
                 spatial_file_path,
                 pause_on_device_disconnect,
             } => replace_source_async(
+                std::mem::take(&mut self.auxiliaries),
                 url,
                 audio_stream,
                 seq,
@@ -2174,6 +2268,7 @@ impl Command for LoadFileTask {
                                 return Ok(());
                             }
                             return replace_source_async(
+                                Vec::new(),
                                 url,
                                 audio_stream,
                                 seq,
@@ -2243,7 +2338,7 @@ impl Command for LoadFileTask {
                             session
                                 .shared
                                 .set_preferred_output_sample_format(preferred_output_sample_format);
-                            session.shared.bind_interrupt(decoder.interrupt_handle());
+                            session.shared.bind_interrupt(decoder.decoder_interrupt());
                             session.shared.set_track_seq(seq);
                             let (decode_thread, decode_commands) = decoder::spawn_decode_worker(
                                 decoder,
@@ -2400,6 +2495,7 @@ pub fn load_file(url: String, seq: Option<f64>) -> Work<LoadFileTask> {
     invalidate_seek_requests();
     cancel_runtime_fade();
     Work::new(LoadFileTask {
+        auxiliaries: Vec::new(),
         url,
         seq: seq.unwrap_or(0.0).max(0.0) as u64,
         audio_stream_ordinal: None,
@@ -2412,6 +2508,7 @@ pub fn load_mkv_track(url: String, track_id: i64, seq: Option<f64>) -> Work<Load
     invalidate_seek_requests();
     cancel_runtime_fade();
     Work::new(LoadFileTask {
+        auxiliaries: Vec::new(),
         url,
         seq: seq.unwrap_or(0.0).max(0.0) as u64,
         audio_stream_ordinal: audio_stream_ordinal_from_track_id(track_id),
@@ -2436,6 +2533,7 @@ pub fn switch_source(
 }
 
 pub struct PrepareNextSourceTask {
+    stems: Vec<LaneSource>,
     url: String,
     seq: u64,
     audio_stream_ordinal: Option<usize>,
@@ -2568,7 +2666,35 @@ impl Command for PrepareNextSourceTask {
         let duration = decoder.duration_secs();
         let preferred_output_sample_format =
             config.resolve_output_sample_format(decoder.source_sample_format());
+        let lane_aux = if self.stems.is_empty() {
+            if shared.lanes.get().is_some() {
+                return Ok(false);
+            }
+            None
+        } else {
+            if !shared.lanes.get().is_some_and(|bus| bus.is_attached())
+                || !multitrack::valid_stems(&self.stems)
+            {
+                return Ok(false);
+            }
+            let position = transition
+                .as_ref()
+                .map_or(0., |plan| plan.b_start_secs)
+                .max(0.);
+            let Ok(aux) = multitrack::prepare_transition_aux(
+                &shared,
+                std::mem::take(&mut self.stems),
+                &config,
+                position,
+                &self.interrupt,
+                self.normalization_gain_db,
+            ) else {
+                return Ok(false);
+            };
+            Some(aux)
+        };
         let mut prepared = Some(PreparedNextSource {
+            lane_aux,
             decoder,
             predecoded,
             url: self.url.clone(),
@@ -2671,7 +2797,7 @@ fn arm_prepared_transition(runtime: &mut PlayerRuntime, prepared: PreparedNextSo
     );
     info.embedded_metadata = Some(prepared.decoder.embedded_metadata());
     info.capabilities = prepared.decoder.capabilities();
-    let armed = armed_transition_from_prepared(
+    let mut armed = armed_transition_from_prepared(
         plan,
         prepared.decoder,
         prepared.predecoded,
@@ -2682,6 +2808,7 @@ fn arm_prepared_transition(runtime: &mut PlayerRuntime, prepared: PreparedNextSo
         prepared.request_id,
         runtime.current_seq,
     );
+    armed.lane_aux = prepared.lane_aux;
     let request_id = prepared.request_id;
     match commands.try_send(decoder::DecodeCommand::ArmTransition {
         armed: Box::new(armed),
@@ -2896,9 +3023,18 @@ impl Command for CommitPreparedNextSourceTask {
                 (transition_ms.ceil() as u64).max(TRANSPORT_FADE_OUT_MS),
             ));
         }
+        if !shared.is_decode_generation_current(generation) {
+            return Err(crate::EngineError::from_reason(
+                "prepared track switch superseded",
+            ));
+        }
+        // Wake a paused decoder blocked on a full queue before sending the switch.
+        shared.paused.store(true, Ordering::Release);
+        let generation = shared.reset_for_decode_resume(0.0, &shared.dsp_settings());
         let send_result = commands.send(decoder::DecodeCommand::SwitchTrack {
             decoder: Box::new(next.decoder),
             predecoded: next.predecoded,
+            lane_aux: next.lane_aux,
             info,
             preferred_output_sample_format: next.preferred_output_sample_format,
             normalization_gain_db: next.normalization_gain_db,
@@ -2919,7 +3055,7 @@ impl Command for CommitPreparedNextSourceTask {
                 crate::EngineError::from_reason("prepared track switch timed out".to_string())
             })?
             .map_err(crate::EngineError::from_reason)?;
-        if !was_playing {
+        {
             let resume_shared = shared.clone();
             call_core_command_blocking("resume-prepared-track-switch", move |runtime| {
                 runtime.cancel_idle_output_release();
@@ -2994,6 +3130,14 @@ pub fn begin_next_source_preparation() -> crate::Result<f64> {
         let Some(session) = runtime.session.as_ref() else {
             return Ok(0.0);
         };
+        if session
+            .shared
+            .lanes
+            .get()
+            .is_some_and(|bus| !bus.is_attached())
+        {
+            return Ok(0.);
+        }
         Ok(session.shared.begin_gapless_prepare() as f64)
     })
 }
@@ -3036,6 +3180,24 @@ pub fn prepare_next_source(
     request_id: f64,
     normalization_gain_db: Option<f64>,
 ) -> Work<PrepareNextSourceTask> {
+    prepare_next_with_stems(
+        url,
+        track_id,
+        seq,
+        request_id,
+        normalization_gain_db,
+        Vec::new(),
+    )
+}
+pub fn prepare_next_with_stems(
+    url: String,
+    track_id: Option<i64>,
+    seq: Option<f64>,
+    request_id: f64,
+    normalization_gain_db: Option<f64>,
+    stems: Vec<LaneSource>,
+) -> Work<PrepareNextSourceTask> {
+    let has_stems = !stems.is_empty();
     let request_id = request_id.max(0.0) as u64;
     let interrupt = Arc::new(PreparationCancellation::default());
     let interrupt_for_command = interrupt.clone();
@@ -3044,9 +3206,10 @@ pub fn prepare_next_source(
             .session
             .as_ref()
             .filter(|session| {
-                session
-                    .shared
-                    .gapless_prepare_request_is_current(request_id)
+                session.shared.lanes.get().is_some() == has_stems
+                    && session
+                        .shared
+                        .gapless_prepare_request_is_current(request_id)
             })
             .map(|session| (session.shared.clone(), request_id));
         if pending.is_some() {
@@ -3060,6 +3223,7 @@ pub fn prepare_next_source(
         url,
         seq: seq.unwrap_or(0.0).max(0.0) as u64,
         audio_stream_ordinal: track_id.and_then(audio_stream_ordinal_from_track_id),
+        stems,
         pending_prepare,
         interrupt,
         normalization_gain_db: normalization_gain_db.unwrap_or(0.0) as f32,
@@ -3292,6 +3456,11 @@ pub fn stop() -> Work<StopTask> {
     Work::new(StopTask)
 }
 
+/// Update the local output trim without cancelling a fade or changing remote volume.
+pub fn set_output_gain_db(db: f64) -> bool {
+    RUNTIME_READY.load(Ordering::Acquire) && OUTPUT_GAIN.set_db(db)
+}
+
 pub fn set_volume(volume: f64) -> crate::Result<()> {
     // Hot path for fades: apply straight to the active session's shared state
     // without touching the RUNTIME mutex, which load/seek tasks can hold for
@@ -3465,6 +3634,30 @@ mod runtime_state_tests {
         }
         assert!(dropped.load(Ordering::Acquire));
     }
+}
+
+/// Validate with the same convolution decoder used by the player.
+pub fn validate_impulse(path: &str) -> std::result::Result<(), String> {
+    crate::dsp::prepare_spatial_effect(path, 48000).map(|_| ())
+}
+/// Enumerate capture endpoints without opening a microphone stream.
+pub fn input_devices() -> Result<Vec<AudioDevice>> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let inputs = host
+        .input_devices()
+        .map_err(|_| EngineError::from_reason("无法读取音频输入设备"))?;
+    Ok(inputs
+        .filter_map(|d| {
+            let name = d.id().ok()?.to_string();
+            let description = d.description().ok()?.name().to_owned();
+            Some(AudioDevice {
+                name,
+                description,
+                is_default: None,
+            })
+        })
+        .collect())
 }
 
 /// Host-requested snapshot follows the same bounded dispatcher as device changes.

@@ -131,3 +131,26 @@ pub fn set_http_proxies(proxies: Vec<String>) -> crate::Result<()> {
         Ok(())
     })
 }
+
+/// Change the demuxer and mix policies for future loads. Leave the current
+/// decoder and independently managed transport and device settings intact.
+pub fn set_reader_options(options: PlayerConfigOptions) -> crate::Result<()> {
+    let next = PlayerConfig::from_options(Some(options));
+    call_core_command("set-reader-options", move |runtime| {
+        let config = &mut runtime.config;
+        config.audio_buffer_secs = next.audio_buffer_secs;
+        config.audio_samplerate = next.audio_samplerate;
+        config.audio_channels = next.audio_channels;
+        config.audio_format = next.audio_format;
+        config.gapless_audio = next.gapless_audio;
+        config.demuxer_readahead_secs = next.demuxer_readahead_secs;
+        config.cache = next.cache;
+        config.cache_secs = next.cache_secs;
+        config.cache_pause = next.cache_pause;
+        config.cache_on_disk = next.cache_on_disk;
+        config.cache_pause_wait_secs = next.cache_pause_wait_secs;
+        config.demuxer_max_bytes = next.demuxer_max_bytes;
+        config.demuxer_max_back_bytes = next.demuxer_max_back_bytes;
+        Ok(())
+    })
+}

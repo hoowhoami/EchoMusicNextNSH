@@ -1,203 +1,371 @@
-import { computed, linkedSignal, resource, signal, View, List, Video } from 'nsh'
+import {PageMemory} from '../pageMemory'
+import {engine} from '../shell/enginePreferences'
+import { songWriter, type Snapshot } from '../ui/songDataset'
+import { CloudCapacity, type CloudCounters } from '../ui/CloudCapacity'
+import { ThemedCover } from '../ui/ThemedCover'
+import { groupTracks } from './Recommendations'
+import { Music } from 'noxus-native'
+import { stickyPage, PageHeader } from '../ui/Page'
+import { CardGrid } from '../ui/CardGrid'
+import { cardWriter, type CardSet } from '../ui/cardDataset'
+import { type Entry, gridGeometry } from '../ui/ContentCard'
+import { DetailTabs } from '../ui/DetailTabs'
+import { searchTrack } from './searchModel'
+import { songTable, SongTable, SongColumns, SongSkeleton } from '../ui/SongTable'
+import { CatalogActions } from '../ui/Library'
+import { Field, SongLocateButton } from '../ui/controls'
+import { continuation, More } from './paging'
+import { LibraryPage } from '../ui/LibraryPage'
+import { cleanup, computed, linkedSignal, resource, signal, View, Video } from 'nsh'
 import { cards, shortcuts, library } from '../layout'
-import { cover, normalize, type Track, type RawTrack } from '../model'
+import { normalize, type Track, type RawTrack } from '../model'
 import { current, go, refresh, revision, type Route } from '../state'
-import { account, query, history, favorites, local, pick, playing, playPause } from '../music'
-import { Button, Cover, Icon, Label, PageHeading } from '../ui/controls'
-import { Options, Songs, Status } from '../ui/Library'
-import { palette as c, metrics as m } from '../ui/theme'
+import { query, playing, playPause, song } from '../music'
+import { Button, Label, PageHeading } from '../ui/controls'
+import { Songs, Status } from '../ui/Library'
 import { fetchFeed } from './feed'
 
 const kinds: Record<string, string> = {
-  歌曲: 'song',
-  歌词: 'lyric',
-  歌手: 'author',
-  专辑: 'album',
+  单曲: 'song',
   歌单: 'special',
+  专辑: 'album',
+  有声: 'audiobook',
+  歌手: 'author',
   MV: 'mv',
 }
-interface Entry {
-  title?: string
-  name?: string
-  id?: number | string
-  hash?: string
-  cloud_list_id?: number
-  global_id?: string
-  creator?: string
-  creator_name?: string
-  description?: string
-  cover_url?: string
-  avatar_url?: string
-  artists?: { name: string }[]
+type Page<T> = { items: T[]; total?: number; page_size?: number }
+function hasMore<T>(page: Page<T>, n: number) {
+  const size = page.page_size || 30
+  return page.items.length > 0 && (page.total == null ? page.items.length === size : page.total > n * size)
 }
-type Page<T> = { items: T[]; total?: number }
-type Result = { tracks?: Track[]; entries?: Entry[]; kind?: string; video?: string; more?: boolean }
+const newSongRanks: Record<string, number> = { 全部: 0, 华语: 21608, 欧美: 28, 韩国: 24045, 日本: 24047 }
+const regions = Object.keys(newSongRanks)
+export type Result = {
+  counters?: CloudCounters
+  title?: string
+  subtitle?: string
+  total?: number
+  snapshot?: Snapshot
+  tracks?: Track[]
+  cards?: CardSet
+  kind?: string
+  video?: string
+  more?: boolean
+}
 function rows(items: RawTrack[], cloud = false) {
   return { tracks: items.map((t) => normalize(t, cloud)) }
 }
 function pageTracks(page: Page<RawTrack>, n: number, cloud = false) {
-  return { ...rows(page.items, cloud), more: (page.total ?? 0) > n * 30 }
+  return { ...rows(page.items, cloud), total: page.total, more: hasMore(page, n) }
 }
-async function load(route: Route, tab: string, n: number): Promise<Result> {
+export function mergeResults(prev: Result, next: Result): Result {
+  const total = next.total ?? prev.total
+  if (prev.cards && next.cards)
+    return { ...prev, cards: next.cards, total, more: next.more && next.cards.length > prev.cards.length }
+  if (prev.snapshot && next.snapshot)
+    return {
+      ...prev,
+      snapshot: next.snapshot,
+      total,
+      counters: next.counters?.max_size != null ? next.counters : prev.counters,
+      more: next.more && next.snapshot.slots.length > prev.snapshot.slots.length,
+    }
+  if (prev.tracks) {
+    const seen = new Set(prev.tracks.map((t) => t.key))
+    const added = (next.tracks ?? []).filter((t) => !seen.has(t.key) && seen.add(t.key))
+    return {
+      ...prev,
+      counters: next.counters?.max_size != null ? next.counters : prev.counters,
+      total,
+      tracks: [...prev.tracks, ...added],
+      more: next.more && added.length > 0,
+    }
+  }
+  return { ...prev, total, more: false }
+}
+async function load(route: Route, tab: string, n: number): Promise<Result & { entries?: Entry[] }> {
   const page = { page: n, page_size: 30 },
     id = Number(route.id)
   switch (route.key) {
     case 'search': {
       const kind = kinds[tab]
-      if (kind === 'song' || kind === 'lyric') {
+      if (kind === 'song') {
         const r = await query<{ page: Page<RawTrack> }>('search', { keyword: route.title, kind, ...page })
-        return pageTracks(r.page, n)
+        return { tracks: r.page.items.map(searchTrack), total: r.page.total, more: hasMore(r.page, n) }
       }
       const r = await query<{ page: Page<Entry> }>('search', { keyword: route.title, kind, ...page })
-      return { entries: r.page.items, kind, more: (r.page.total ?? 0) > n * 30 }
+      return { entries: r.page.items, kind, more: hasMore(r.page, n), total: r.page.total }
     }
-    case 'ranking':
-      return { entries: await query<Entry[]>('rank_list'), kind: 'rank' }
-    case 'rank':
-      return rows((await query<{ songs: RawTrack[] }>('rank_audio', { rank_id: id })).songs)
-    case 'artists':
+    case 'new': {
+      const result = await query<{ songs: RawTrack[]; total?: number }>('top_song', {
+        rank_id: newSongRanks[tab],
+        page: n,
+      })
+      const total = result.total
       return {
-        entries: (
-          await query<{ groups: { artists: Entry[] }[] }>('artist_lists', {
-            sex: 0,
-            category: 0,
-            musician: 0,
-          })
-        ).groups.flatMap((g) => g.artists),
-        kind: 'author',
+        ...rows(result.songs),
+        total,
+        more: result.songs.length > 0 && (total == null ? result.songs.length === 100 : total > 100 * n),
       }
-    case 'explore':
-      return { entries: await query<Entry[]>('top_playlist', { category_id: '660' }), kind: 'special' }
-    case 'special':
-      return pageTracks(await query('playlist_track_all', { global_id: route.id, ...page }), n)
-    case 'author':
-      return pageTracks(await query('artist_audios_new', { id, ...page }), n)
-    case 'album':
-      return pageTracks((await query<{ page: Page<RawTrack> }>('album_songs', { id, ...page })).page, n)
-    case 'cloud':
-      return pageTracks((await query<{ page: Page<RawTrack> }>('user_cloud', page)).page, n, true)
-    case 'cloud-list':
-      return pageTracks(
-        (await query<{ page: Page<RawTrack> }>('playlist_track_all_new', { cloud_list_id: id, ...page }))
-          .page,
-        n,
-      )
+    }
+    case 'cloud': {
+      const result = await query<{ page: Page<RawTrack>; counters?: CloudCounters }>('user_cloud', page)
+      return { ...pageTracks(result.page, n, true), counters: result.counters }
+    }
     case 'mv': {
-      const result = await query<{ url: string }>('video_url', { hash: route.id })
-      if (!result.url) throw Error('暂无可播放的视频')
+      const hash = route.id || (await Music.songMv(route.track?.versionId || String(route.track?.id || ''),engine().mvResolution))
+      const result = await query<{ url: string } | null>('video_url', { hash })
+      if (!result?.url) throw Error('暂无可播放的视频')
       return { video: result.url }
     }
-    default:
-      return { tracks: (await fetchFeed(route.key)).songs }
+    default: {
+      const feed = await fetchFeed(route.key, route.tags, route.id)
+      const group =
+        route.key !== '3103' && route.id
+          ? feed.groups.find((g) => String(g.id ?? g.title) === route.id)
+          : undefined
+      if (group)
+        return { tracks: groupTracks(feed.songs, group), title: group.title, subtitle: group.description }
+      return { tracks: feed.songs, title: feed.title, subtitle: feed.subtitle, total: feed.total }
+    }
   }
 }
-function EntryRow(p: { item: Entry; kind: string }) {
-  const title = () => p.item.title || p.item.name || ''
-  return (
-    <View
-      hoverStyle={{ backgroundColor: c().muted }}
-      class="h-17.5 mb-0.5 flex-row gap-3.5 p-2 items-center cursor-pointer transition-colors duration-120"
-      style={{ borderRadius: m.control }}
-      onPress={() =>
-        go({
-          key: p.kind,
-          title: title(),
-          id: String(p.kind === 'mv' ? p.item.hash : p.item.global_id || p.item.id),
-        })
-      }
-    >
-      <Cover size={56} round={p.kind === 'author'} url={cover(p.item.cover_url || p.item.avatar_url)} />
-      <View class="flex-1 gap-1">
-        <Label text={title()} size={14} weight={600} />
-        <Label
-          text={
-            p.item.creator ||
-            p.item.creator_name ||
-            p.item.description ||
-            p.item.artists?.map((a) => a.name).join(' / ') ||
-            ''
-          }
-          color={c().secondary}
-          size={12}
-        />
-      </View>
-      <Icon name="chevron-right" size={14} />
-    </View>
-  )
-}
-export function Catalog() {
-  const tab = signal('歌曲'),
-    page = signal(1)
+const positions = new PageMemory<Route, { tab: string; filter: string; sort: number; y: number }>()
+export function Catalog(p: { source?: typeof load }) {
+  const fetchPage = p.source ?? load
   const route = current()
   const name = route.key
+  const saved = positions.get(route)
+  const newSongs = name === 'new'
+  const recommendation = !!cards[name] && !['fm', 'daily'].includes(name)
+  const tab = signal(saved?.tab ?? (newSongs ? '全部' : '单曲'))
   const title =
     route.title || cards[name]?.label || shortcuts[name]?.label || library[name]?.label || '本地音乐'
-  const localList = ({ favorites, history, local } as Partial<Record<string, typeof local>>)[name]
-  const request = computed(() => (localList ? null : { page: page(), tab: tab(), revision: revision() }))
+  const detail = (
+    {
+      cloud: { type: 'CLOUD', previewTitle: '音乐云盘' },
+    } as Record<string, { type: string; previewTitle: string }>
+  )[name]
+  const counts = signal<Record<string, number>>({})
+  const request = computed(() => ({ tab: tab(), revision: revision() }))
+  const writer = songWriter()
+  const cardStore = cardWriter('search')
+  async function fetch(t: string, n: number, prev?: Result): Promise<Result> {
+    const indexed = (name === 'search' && t === '单曲') || !!detail || recommendation
+    const db = indexed ? (prev?.snapshot?.db ?? writer.start()) : undefined
+    const gridDb = name === 'search' && !indexed ? (prev?.cards?.db ?? cardStore.start()) : undefined
+    if (!gridDb) cardStore.clear()
+    const { entries, ...value } = await fetchPage(route, t, n)
+    if (gridDb && entries) {
+      return { ...value, cards: await cardStore.put(gridDb, entries, prev?.cards?.length) }
+    }
+    if (!db || !value.tracks) return value
+    const { tracks, ...meta } = value
+    return { ...meta, snapshot: await writer.put(db, tracks, prev?.snapshot) }
+  }
   const data = resource(request, async (params, { signal: abort }) => {
-    const value = await load(route, params.tab, params.page)
+    const value = await fetch(params.tab, 1)
+    if (!abort.aborted && newSongs && value.total != null) {
+      const total = value.total
+      counts.update((old) => ({ ...old, [params.tab]: total }))
+    }
     if (!abort.aborted && value.video && playing()) playPause()
     return value
   })
-  // A different tab/page must never show the previous page while it loads.
-  const result = () => (data.state() === 'ready' ? data() : undefined)
+  const pages = continuation(
+    () => (data.state() === 'ready' ? data() : undefined),
+    (n, prev) => fetch(tab(), n, prev),
+    mergeResults,
+  )
+  const result = pages.result
+  const pending = computed(() => !result())
+  const video = computed(() => result()?.video)
+  const showGrid = computed(() => !!result()?.cards?.length)
   const error = linkedSignal(() => {
     // Discard a local video playback error as soon as a new request starts.
     request()
     const cause = data.error()
     return cause instanceof Error ? cause.message : String(cause ?? '')
   })
-  const tracks = () => (localList ? localList() : (result()?.tracks ?? []))
+  const tracks = () => result()?.tracks ?? []
+  const snapshot = () => result()?.snapshot
+  const size = () => snapshot()?.slots.length ?? tracks().length
+  const table = songTable(tracks, name === 'search', saved, name === 'search' ? snapshot : undefined)
+  const width = signal(860)
+  const tabsWidth = signal(0)
+  const compactResults = () => width() - 48 < 380
+  const filterWidth = () => Math.min(180, Math.max(112, width() - 48 - tabsWidth() - 36 - 16))
+  const grid = computed(() => gridGeometry(width(), tab() === 'MV', tab() === '歌手'))
+  const singles = () => name === 'search' && tab() === '单曲'
+  const page = stickyPage(
+    () => (singles() ? 64 : 56),
+    () => (singles() ? 56 : 0),
+    () => (singles() ? 100 : 56),
+    saved?.y,
+  )
+  const search = name === 'search'
+  if (search || newSongs)
+    cleanup(() => {
+      positions.set(route, { tab: tab(), filter: table.search(), sort: table.sort(), y: page.offset() })
+    })
   return (
-    <View class="flex-1">
-      <PageHeading title={name === 'search' ? '搜索 “' + title + '”' : title}>
-        {name === 'local' && <Button label="添加音乐" icon="folder-open" press={pick} />}
-        {name === 'search' && (
-          <Options
-            labels={Object.keys(kinds)}
-            value={tab()}
-            change={(v) => {
-              page.set(1)
-              tab.set(v)
-            }}
-          />
-        )}
-      </PageHeading>
-      {error() ? (
+    <View class="flex-1 overflow-hidden" onLayout={(e) => width.set(e.bounds.size.width)}>
+      {!recommendation && !search && (!detail || !result() || !!error()) && <PageHeading title={title} />}
+      {recommendation ? (
+        <LibraryPage
+          snapshot={snapshot()}
+          pages={pages}
+          busy={data.loading()}
+          retry={() => data.refetch()}
+          error={error()}
+          showSort={false}
+          route={
+            newSongs ? { ...route, id: String(newSongRanks[tab()]), title: title + ' · ' + tab() } : route
+          }
+          detail={{
+            type: 'RECOMMEND',
+            title: result()?.title || title,
+            subtitle: result()?.subtitle || route.subtitle,
+            count: result()?.total,
+            items: tracks(),
+            artwork: '',
+            previewTitle: title,
+          }}
+          cover={(size) => <ThemedCover size={size} icon="gift" />}
+          tabs={
+            newSongs
+              ? (switchTab, top) => (
+                  <DetailTabs
+                    id="new-song-tabs"
+                    labels={regions}
+                    value={tab()}
+                    counts={counts()}
+                    top={top}
+                    change={(next) => {
+                      switchTab(tab(), next)
+                      tab.set(next)
+                    }}
+                  />
+                )
+              : undefined
+          }
+        />
+      ) : error() ? (
         <Status title={error()}>
           <Button
             label={error().includes('登录') ? '登录' : '重试'}
             press={() => (error().includes('登录') ? go('login') : refresh())}
           />
         </Status>
-      ) : !localList && !result() ? (
-        <Status title="正在加载…" />
-      ) : result()?.video ? (
+      ) : pending() ? (
+        singles() ? (
+          <SongSkeleton table={table} top={page.inset()} />
+        ) : (
+          <Status busy title="正在加载…" />
+        )
+      ) : detail ? (
+        <LibraryPage
+          snapshot={snapshot()}
+          pages={pages}
+          cover={name === 'cloud' ? (size) => <ThemedCover size={size} icon="cloud" /> : undefined}
+          secondary={name === 'cloud' ? () => <CloudCapacity counters={result()?.counters} /> : undefined}
+          detail={{
+            ...detail,
+            title,
+            subtitle: route.subtitle,
+            items: tracks(),
+            count: result()?.total || size(),
+            artwork: route.artwork || (name === 'album' ? tracks()[0]?.artwork : '') || '',
+            round: name === 'author',
+          }}
+        />
+      ) : video() ? (
         <Video
           style={{ flex: 1 }}
           src={result()?.video || ''}
           controls
           onError={(e) => error.set(e.message)}
         />
+      ) : singles() ? (
+        table.count() ? (
+          <SongTable query={title} table={table} pages={pages} page={page} />
+        ) : (
+          <Status title={size() ? '未找到匹配歌曲' : '暂无搜索结果'} />
+        )
+      ) : showGrid() ? (
+        <CardGrid
+          id="result-grid"
+          prefix="result-card-"
+          page={page}
+          pages={pages}
+          grid={grid()}
+          source={result()?.cards}
+          kind={result()?.kind || ''}
+        />
       ) : tracks().length > 0 ? (
-        <Songs items={tracks()} />
-      ) : (result()?.entries?.length ?? 0) > 0 ? (
-        <List each={result()?.entries ?? []} class="flex-1 mx-6">
-          {(item) => <EntryRow item={item()} kind={result()?.kind || ''} />}
-        </List>
+        <Songs items={tracks()} pages={pages} />
       ) : (
-        <Status
-          title={name === 'history' ? '暂无播放历史' : name === 'favorites' ? '还没有喜欢的歌曲' : '暂无内容'}
-        >
-          {name === 'fm' && !account() && <Button label="登录" press={() => go('login')} />}
-        </Status>
+        <Status title="暂无内容" />
       )}
-      {(page() > 1 || result()?.more) && (
-        <View class="h-11 items-center justify-center flex-row gap-3">
-          <Button label="上一页" small disabled={page() === 1} press={() => page.update((n) => n - 1)} />
-          <Label text={String(page())} />
-          <Button label="下一页" small disabled={!result()?.more} press={() => page.update((n) => n + 1)} />
-        </View>
+      {search && (
+        <PageHeader page={page} id="search">
+          <View
+            testID="search-heading"
+            class="flex-row gap-3 items-center overflow-hidden"
+            style={{ height: page.height() }}
+          >
+            <Label text={'搜索「' + title + '」'} fill weight={600} size={22} />
+            {singles() && (
+              <CatalogActions
+                table={table}
+                search
+                compact={width() < 460}
+                pinned={page.progress() === 1}
+                items={table.items()}
+                pages={pages}
+              />
+            )}
+          </View>
+          <View testID="search-toolbar" class="flex-row h-14 gap-2 items-center">
+            <DetailTabs
+              id="search-tabs"
+              measure={tabsWidth.set}
+              labels={Object.keys(kinds)}
+              value={tab()}
+              count={result()?.total}
+              top={() => page.top(true)}
+              change={(v) => {
+                page.top()
+                table.filter('')
+                table.sort.set(0)
+                tab.set(v)
+              }}
+            />
+            {singles() && (
+              <>
+                <View style={{ width: filterWidth() }}>
+                  <Field
+                    height={36}
+                    id="result-filter"
+                    filter={compactResults() ? 'narrowResults' : 'results'}
+                    placeholder={compactResults() ? '筛选' : '筛选当前结果'}
+                    value={table.search()}
+                    change={table.filter}
+                    submit={(v) => {
+                      table.filter(v)
+                      if (v.trim() && result()?.more) void pages.load(() => table.filter(table.search()))
+                    }}
+                  />
+                </View>
+                <SongLocateButton disabled={!song() || !table.count()} press={table.locate} />
+              </>
+            )}
+          </View>
+          {singles() && <SongColumns table={table} />}
+        </PageHeader>
+      )}
+      {result()?.more && (
+        <More pages={pages} count={result()?.cards?.length ?? size()} total={result()?.total} />
       )}
     </View>
   )

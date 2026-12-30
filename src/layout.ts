@@ -19,12 +19,14 @@ export const cards: Catalog = {
 export const shortcuts: Catalog = {
   home: { label: '歌曲推荐', icon: 'sparkles' },
   explore: { label: '推荐歌单', icon: 'compass' },
+  'playlist-categories': { label: '分类歌单', icon: 'list' },
   '3107': { label: '概念免费听', icon: 'gift' },
   new: cards.new,
   fm: cards.fm,
   daily: cards.daily,
   ranking: { label: '排行榜', icon: 'trophy' },
   artists: { label: '歌手推荐', icon: 'users' },
+  purchased: { label: '已购音乐', icon: 'shopping-bag' },
 }
 export const library: Catalog = {
   favorites: { label: '我最喜爱', icon: 'heart' },
@@ -89,9 +91,14 @@ export function validOrder(editor: Editor, keys: unknown) {
     : []
   return result.length ? result : defaults
 }
-export function move(order: string[], from: number, to: number) {
+export function move<T>(order: T[], from: number, to: number) {
   if (from < 0 || to < 0 || from >= order.length || to >= order.length || from === to) return order
   const copy = order.slice()
   copy.splice(to, 0, copy.splice(from, 1)[0])
   return copy
+}
+
+// Keep the mounted buttons (and their anchors) when only the available space changes.
+export function sameKeys(a: readonly string[], b: readonly string[]) {
+  return a.length === b.length && a.every((key, i) => key === b[i])
 }

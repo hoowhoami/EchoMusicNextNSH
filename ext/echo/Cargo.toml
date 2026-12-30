@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/echo-api", "crates/echo-log", "crates/echo-audio", "crates/echo-opencc"]
+members = ["crates/echo-api", "crates/echo-log", "crates/echo-audio", "crates/echo-opencc","crates/echo-audio-capture","crates/echo-upnp","crates/echo-airplay"]
 
 [workspace.package]
 version = "0.1.0"
